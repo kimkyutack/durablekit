@@ -1,0 +1,18 @@
+{
+  // Phase 1 platform spike. Local development and tests only — never deployed.
+  // See docs/PLATFORM_SPIKE.md and docs/DECISIONS.md (ADR-0008, ADR-0010).
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "durablekit-spike",
+  "main": "src/index.ts",
+  // Must not be newer than the installed workerd build. >= 2026-04-07 enables
+  // `web_socket_auto_reply_to_close` by default.
+  "compatibility_date": "2026-11-27",
+  "durable_objects": {
+    "bindings": [{ "name": "SPIKE_ROOM", "class_name": "SpikeRoom" }],
+  },
+  // Declarative Durable Object class configuration (Wrangler >= 4.107.0).
+  // Mutually exclusive with the legacy `migrations` array (`new_sqlite_classes`).
+  "exports": {
+    "SpikeRoom": { "type": "durable-object", "storage": "sqlite" },
+  },
+}
