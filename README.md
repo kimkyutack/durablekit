@@ -2,7 +2,7 @@
 
 TypeScript toolkit for real-time multiplayer applications on **Cloudflare Workers** and **SQLite-backed Durable Objects**.
 
-> **Status: pre-alpha (Phase 2: room lifecycle and message handler API).** The API is experimental and the package is not published. Do not use it in production.
+> **Status: pre-alpha. Phase 3 is complete in local tests only:** room lifecycle and message handlers, idempotent requests, authoritative state sync, and opt-in session recovery with resume tokens. These were tested under workerd and SQLite with `@cloudflare/vitest-plugin`. **Nothing has been verified on real Cloudflare yet**, including hibernation, alarms and close-event timing. Phase 4 (production guardrails) is in planning; see [docs/PHASE_4_PLAN.md](docs/PHASE_4_PLAN.md). The API is experimental and the package is not published. Do not use it in production.
 
 ## What it will provide
 
