@@ -30,6 +30,7 @@ npm ci
 src/                 Library source. src/index.ts is the only public entry point.
 tests/unit/          Unit tests (Vitest project "unit", run in workerd).
 tests/integration/   Durable Object / WebSocket integration tests against spike/ (project "integration").
+tests/room/          Room API tests (project "room") against tests/room/fixture, a Worker using the public API.
 spike/               Phase 1 platform spike Worker + wrangler.jsonc (not shipped; ADR-0010).
 docs/                Specs, ADRs, platform notes, security policy.
 .github/             CI workflow and Dependabot configuration.

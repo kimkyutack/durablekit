@@ -2,7 +2,7 @@
 
 TypeScript toolkit for real-time multiplayer applications on **Cloudflare Workers** and **SQLite-backed Durable Objects**.
 
-> **Status: pre-alpha (Phase 0 — project skeleton).** There is no public API yet, and the package is not published. Do not use it in production.
+> **Status: pre-alpha (Phase 2: room lifecycle and message handler API).** The API is experimental and the package is not published. Do not use it in production.
 
 ## What it will provide
 
@@ -28,7 +28,8 @@ DurableKit does **not** authenticate users. Your application stays responsible f
 - [Product specification](docs/PRODUCT_SPEC.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Architecture decision records](docs/DECISIONS.md)
-- [Cloudflare platform notes](docs/PLATFORM_NOTES.md)
+- [Cloudflare platform notes](docs/PLATFORM_NOTES.md) and [platform spike](docs/PLATFORM_SPIKE.md)
+- [Wire protocol](docs/PROTOCOL.md), [error codes](docs/ERROR_CODES.md), [room lifecycle](docs/ROOM_LIFECYCLE.md)
 - [Implementation plan](docs/IMPLEMENTATION_PLAN.md) and [acceptance criteria](docs/ACCEPTANCE_CRITERIA.md)
 - [Development guide](docs/DEVELOPMENT.md)
 - [Security policy and threat model](docs/SECURITY.md)

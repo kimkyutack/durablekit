@@ -1,0 +1,23 @@
+{
+  // Test Worker for the Phase 2 room API. Local tests only — never deployed.
+  "$schema": "../../../node_modules/wrangler/config-schema.json",
+  "name": "durablekit-room-fixture",
+  "main": "worker.ts",
+  "compatibility_date": "2026-11-27",
+  "durable_objects": {
+    "bindings": [
+      { "name": "GAME_ROOM", "class_name": "GameRoom" },
+      { "name": "SHORT_RETENTION_ROOM", "class_name": "ShortRetentionRoom" },
+      { "name": "KV_ROOM", "class_name": "KvRoom" },
+      { "name": "SYNC_ROOM", "class_name": "SyncRoom" },
+    ],
+  },
+  "exports": {
+    "GameRoom": { "type": "durable-object", "storage": "sqlite" },
+    "ShortRetentionRoom": { "type": "durable-object", "storage": "sqlite" },
+    "SyncRoom": { "type": "durable-object", "storage": "sqlite" },
+    // Deliberately KV-backed to exercise the startup storage check (ADR-0016).
+    // Cloudflare rejects new KV-backed namespaces in production; this is a local fixture.
+    "KvRoom": { "type": "durable-object", "storage": "legacy-kv" },
+  },
+}

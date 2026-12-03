@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import * as durablekit from "../../src/index.js";
+import * as protocolEntry from "../../src/protocol/index.js";
 
 // Phase 0 smoke tests. They prove that the test toolchain executes inside the
 // Workers runtime (workerd) rather than Node.js, and that the runtime exposes
@@ -31,8 +32,47 @@ describe("test runtime", () => {
   });
 });
 
-describe("package entry point", () => {
-  it("exports no public API before Phase 1", () => {
-    expect(Object.keys(durablekit)).toEqual([]);
+describe("package entry points", () => {
+  it("exports exactly the intended runtime API from the root entry", () => {
+    expect(Object.keys(durablekit).sort()).toEqual(
+      [
+        "APPLICATION_ERROR_CODE_PATTERN",
+        "CLOSE_CODES",
+        "DEFAULT_MAX_MESSAGE_BYTES",
+        "DEFAULT_MAX_PARTICIPANTS",
+        "DEFAULT_REQUEST_ID_RETENTION_MS",
+        "ERROR_CODES",
+        "MAX_PAYLOAD_DEPTH",
+        "MAX_SYNC_FRAME_BYTES",
+        "MESSAGE_TYPE_PATTERN",
+        "PROTOCOL_VERSION",
+        "REQUEST_ID_PATTERN",
+        "RESERVED_TYPE_PREFIX",
+        "RoomError",
+        "SUPPORTED_PROTOCOL_VERSIONS",
+        "closeRoom",
+        "connectToRoom",
+        "createRoom",
+        "defineRoom",
+        "getRoomInfo",
+      ].sort(),
+    );
+  });
+
+  it("keeps the protocol entry free of server APIs", () => {
+    expect(Object.keys(protocolEntry).sort()).toEqual(
+      [
+        "APPLICATION_ERROR_CODE_PATTERN",
+        "CLOSE_CODES",
+        "ERROR_CODES",
+        "MAX_PAYLOAD_DEPTH",
+        "MAX_SYNC_FRAME_BYTES",
+        "MESSAGE_TYPE_PATTERN",
+        "PROTOCOL_VERSION",
+        "REQUEST_ID_PATTERN",
+        "RESERVED_TYPE_PREFIX",
+        "SUPPORTED_PROTOCOL_VERSIONS",
+      ].sort(),
+    );
   });
 });

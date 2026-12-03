@@ -27,6 +27,13 @@ export default defineConfig({
         plugins: [cloudflareTest({ wrangler: { configPath: "./spike/wrangler.jsonc" } })],
         test: { name: "integration", include: ["tests/integration/**/*.test.ts"] },
       },
+      {
+        // Room API tests against a test Worker that uses the library's public entry point.
+        plugins: [
+          cloudflareTest({ wrangler: { configPath: "./tests/room/fixture/wrangler.jsonc" } }),
+        ],
+        test: { name: "room", include: ["tests/room/**/*.test.ts"] },
+      },
     ],
   },
 });

@@ -59,26 +59,66 @@ Do not promise production readiness merely because v0.1 ships. Mark the release 
 - **Room state**: authoritative state owned and changed by server handlers.
 - **Resume token**: short-lived opaque credential used to reconnect a session; not a replacement for application authentication.
 
-## 8. Proposed public API direction
+## 8. Public API (experimental, Phase 2)
 
-This is a design target, not a final API. Claude must validate ergonomics and platform constraints with a runnable spike and ADR before freezing it.
+The original design target (`RoomOptions` + `MultiplayerRoom` class) was replaced after the Phase 1 spike and an API review by the Cloudflare-first builder below (ADR-0013). It is **experimental** until the first publish.
 
 ```ts
-type RoomOptions<State, ClientMessage, ServerMessage> = {
-  maxConnections: number;
-  maxMessageBytes: number;
-  validateClientMessage: (value: unknown) => ClientMessage;
-  createInitialState: () => State;
-  onMessage: (context: RoomContext<State>, message: ClientMessage) => Promise<void> | void;
-};
+import { RoomError, connectToRoom, createRoom, defineRoom } from "durablekit";
 
-class MultiplayerRoom<State, ClientMessage, ServerMessage> {
-  // Cloudflare Durable Object implementation; exact constructor/binding
-  // and exported class shape must follow current Workers requirements.
+interface GameState {
+  turn: string | null;
+  board: (string | null)[];
 }
+interface Player {
+  name: string;
+}
+
+const tictactoe = defineRoom<GameState, Player, Env>({
+  initialState: () => ({ turn: null, board: Array(9).fill(null) }),
+  maxParticipants: 2,
+  onJoin: (ctx) => {
+    ctx.state.turn ??= ctx.participant.id;
+  },
+});
+
+tictactoe.onMessage("cell:mark", {
+  payload: (input) => parseCell(input), // runtime validation, required
+  validate: async (ctx, cell) => {
+    // optional async pre-check (stale snapshot)
+    if (ctx.state.turn !== ctx.sender.id) throw new RoomError("FORBIDDEN", "Not your turn.");
+  },
+  handler: (ctx, cell) => {
+    // synchronous, latest state, atomic
+    if (ctx.state.turn !== ctx.sender.id) throw new RoomError("FORBIDDEN", "Not your turn.");
+    if (ctx.state.board[cell] !== null) throw new RoomError("CELL_TAKEN");
+    ctx.state.board[cell] = ctx.sender.id;
+    ctx.broadcast("board:changed", { board: ctx.state.board });
+  },
+});
+
+export class TicTacToeRoom extends tictactoe.DurableObject {}
+
+export default {
+  async fetch(request, env) {
+    const user = await authenticate(request); // your auth, not DurableKit's
+    return connectToRoom(env.TICTACTOE, roomIdFrom(request), request, {
+      id: user.id,
+      data: { name: user.name },
+    });
+  },
+} satisfies ExportedHandler<Env>;
 ```
 
-The actual public API must not expose a misleading generic abstraction that hides Cloudflare lifecycle requirements. Prefer a clear Cloudflare-first API with typed hooks.
+Guarantees:
+
+- Each message is validated at runtime.
+- State transitions are synchronous and transactional, on the latest state.
+- Events are sent only after commit.
+- Messages from one connection are processed in order.
+- Request ids are applied at most once within the retention window.
+
+Docs: [PROTOCOL.md](PROTOCOL.md), [ERROR_CODES.md](ERROR_CODES.md), [ROOM_LIFECYCLE.md](ROOM_LIFECYCLE.md).
 
 ## 9. Security and trust model
 

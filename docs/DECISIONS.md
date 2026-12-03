@@ -133,3 +133,191 @@ Create one numbered ADR per material decision. Do not silently change accepted d
   5. Session cleanup must not depend on `webSocketClose` running, because abrupt disconnects can skip it. Phase 4 needs expiry-based cleanup, such as alarms or lazy expiry on access.
   6. Handlers catch application errors and answer with stable error codes. Thrown errors do not close the socket or reset the instance locally (F7), so they would leave the client without a reply.
 - Consequence: The production auto-reply behaviour and real idle hibernation still need verification in a Cloudflare environment. That is an approval-gated item listed in docs/PLATFORM_SPIKE.md.
+
+## ADR-0013: Public room API — `defineRoom` builder, `onMessage` with parse / validate / handler
+
+- Status: Accepted, **experimental** (Phase 2, 2026-12-01). The package is unpublished (`private: true`) and pre-0.1, so this contract can still change without a semver break. The maintainer should review it before the first publish (Phase 6).
+- Context:
+  - The requested shape was `room.onMessage(type, { validate, handler })`.
+  - ADR-0011 requires async checks to run before a synchronous state transition.
+  - AGENTS.md requires runtime validation of every client payload.
+  - Workers require Durable Object classes to be exported classes that are named in `wrangler.jsonc`.
+- Decision:
+  - Usage:
+    ```ts
+    const game = defineRoom<GameState, PlayerData, Env>({
+      initialState: () => ({ players: {} }),
+      maxParticipants: 4,
+      onJoin: (ctx) => { /* sync */ },
+      onLeave: (ctx) => { /* sync */ },
+    });
+    game.onMessage("player:move", {
+      payload: parseMove,                        // (input: unknown) => Move   — required, sync
+      validate: async (ctx, move) => { ... },    // optional, may await; returns a value passed on
+      handler: (ctx, move, checked) => { ... },  // required, synchronous, mutates ctx.state
+    });
+    export class GameRoom extends game.DurableObject {}
+    ```
+  - Differences from the requested example, and why:
+    1. **`payload` parser is required.** TypeScript types are not runtime validation. A plain function keeps the SDK dependency-free; zod/valibot users pass `(v) => schema.parse(v)`. Standard Schema support can be added later without breaking anything.
+    2. **`validate` may return a value** (for example data fetched from another service). The value reaches `handler` as its third argument, with full type inference. Everything else `validate` sees is a read-only **snapshot** that may be stale by the time `handler` runs.
+    3. **`handler` must be synchronous.** Its declared return type is `Result | undefined`, so an `async` handler is a compile error. A returned thenable is also rejected at runtime: the state is rolled back and the client receives `INTERNAL_ERROR`. The handler always receives the **latest** state, inside a storage transaction. It must re-check every precondition there, and can reject with `throw new RoomError(code)`.
+    4. Handlers are registered once at module load. Registering after the first instance exists, registering the same type twice, or using the reserved `dk:` prefix throws immediately.
+  - The Durable Object class comes from `game.DurableObject`, and users declare `export class X extends game.DurableObject {}` so that Wrangler sees a named class.
+  - Room administration uses Worker-side helpers (`createRoom`, `getRoomInfo`, `closeRoom`, `connectToRoom`). They return `RoomResult<T>` values (`{ ok: true, value } | { ok: false, error }`) instead of throwing, per ADR-0011 (6).
+  - Client-safe protocol types and constants are also exported from a `durablekit/protocol` subpath that does not import `cloudflare:workers`, so browser bundles can use them.
+- Alternatives rejected:
+  - A static `messages: { … }` map: weaker per-handler inference of the parse and validate types.
+  - An `async handler`: this is the lost-update hazard measured in F4.
+  - A required schema library: adds a dependency.
+
+## ADR-0014: Message pipeline and race-condition strategy
+
+- Status: Accepted (Phase 2, 2026-12-01)
+- Decision: every inbound message runs through this fixed pipeline:
+  1. Frame checks (synchronous). Binary frames and malformed JSON get `INVALID_MESSAGE`. A frame larger than `maxMessageBytes` closes the socket with 1009.
+  2. Envelope checks (synchronous). A missing `v` gets `INVALID_MESSAGE`. A `v` other than 1 gets `UNSUPPORTED_PROTOCOL_VERSION` with the supported versions. Invalid `type` or `id` values get `INVALID_MESSAGE`.
+  3. **Per-connection FIFO.** Messages from one connection are processed strictly in arrival order through an in-memory promise chain. Different connections proceed concurrently.
+  4. Pre-checks (synchronous):
+     - the room is open (`ROOM_CLOSED`);
+     - a handler exists for the type (`UNKNOWN_MESSAGE_TYPE`);
+     - the request id has not already been committed (`DUPLICATE_REQUEST`);
+     - the id is not currently in flight (`DUPLICATE_REQUEST`);
+     - the payload parses (`INVALID_MESSAGE`).
+  5. `validate` (asynchronous, optional), against a read-only snapshot.
+  6. **Critical section** (synchronous, a single `transactionSync`). It re-checks room status, the sender's membership and the request-id ledger against current storage, then:
+     - runs `handler` on a cloned draft of the latest state;
+     - persists the new state and increments `stateVersion`;
+     - records the request id.
+       Everything commits together or rolls back together.
+  7. **Outbox.** `broadcast` and `sendTo` calls made inside `handler` are queued and sent only after the commit, followed by the response. Nothing is sent after a rollback.
+- Why this prevents races:
+  - Two critical sections cannot interleave, because nothing in them awaits (ADR-0011, F4).
+  - Anything decided during `validate` is re-checked against committed state.
+  - A request id is ledgered in the same transaction as its side effects.
+  - The in-memory in-flight set rejects a concurrent duplicate before its `validate` runs.
+  - Per-connection FIFO keeps one client's messages in order, even when an earlier message has a slower `validate`.
+- Retention: a request id is remembered per participant (so it survives reconnects) for `requestIdRetentionMs`, 10 minutes by default. Expired ids are pruned lazily during writes. Only requests whose handler **committed** are recorded; rejected requests may be retried with the same id. Phase 3 extends this (replaying the stored result, and conflict detection when an id is reused with a different payload).
+- Errors:
+  - `RoomError` thrown from `payload`, `validate`, `handler`, `onJoin` or `onLeave` becomes an error response with that code and message.
+  - Any other exception becomes `INTERNAL_ERROR` with a generic message. Details go only to the `onError` hook, which defaults to a one-line `console.error` without the payload.
+  - Exceptions never propagate out of Durable Object handlers or RPC methods (F7).
+
+## ADR-0015: Protocol v1 envelope, stable error codes, HTTP and close-code mapping
+
+- Status: Accepted (Phase 2, 2026-12-01)
+- Decision:
+  - The wire protocol has its own version: `PROTOCOL_VERSION = 1`, independent of the package version. Every frame carries `v`.
+  - Message shapes:
+    - client → server: `{ v, type, id, payload? }`;
+    - server → client: `{ v, kind: "response", id, ok, result | error }` or `{ v, kind: "event", type, payload }`.
+  - Full specification: `docs/PROTOCOL.md`.
+  - Error codes form a closed, documented set (`docs/ERROR_CODES.md`), each with a fixed HTTP status and WebSocket close code. Applications may add their own codes matching `^[A-Z][A-Z0-9_]{1,63}$` through `RoomError`.
+  - **Admission errors are sent as WebSocket close codes, not HTTP statuses.** Browsers cannot read the status of a failed WebSocket upgrade. The room therefore accepts the socket, closes it immediately with `4000 + HTTP status` (for example 4409 `ROOM_FULL`), and uses the error code as the close reason. The only HTTP error is 426 `UPGRADE_REQUIRED` for non-WebSocket requests.
+  - Relationship to Phase 1 codes:
+    - 1009 (frame too large) and 1011 (missing metadata) are unchanged.
+    - The spike's `BINARY_NOT_SUPPORTED` becomes `INVALID_MESSAGE` in the SDK.
+    - The spike keeps its own codes, because it is not SDK API.
+  - `RATE_LIMITED` is reserved now but not emitted until Phase 4.
+
+## ADR-0016: Internal storage schema and startup check
+
+- Status: Accepted (Phase 2, 2026-12-01)
+- Decision:
+  - SDK tables use the `_dk_` prefix, which leaves the namespace free for application tables, and are `STRICT`:
+    - `_dk_schema(version)`
+    - `_dk_room` (one row)
+    - `_dk_participants`
+    - `_dk_requests`
+  - The constructor runs a synchronous startup check:
+    1. Access `ctx.storage.sql`. If it throws (a KV-backed class), record `STORAGE_UNAVAILABLE` and log an actionable message that names both configuration forms (ADR-0008).
+    2. Run the versioned migrations, one `transactionSync` per step.
+    3. If the stored version is **newer** than the code supports (a rollback after an upgrade) or the schema table is malformed, record `STORAGE_UNAVAILABLE` and never touch the data.
+  - Constructors never throw. Every entry point (fetch, RPC, WebSocket handlers) checks the recorded startup error and answers with the stable error.
+  - Migrations are idempotent, because the version table plus `CREATE TABLE` per step means re-instantiation does no work.
+  - Room creation is guarded: a second `createRoom` gets `ROOM_ALREADY_EXISTS`, and `createRoom` on a closed room gets `ROOM_CLOSED`.
+
+## ADR-0017: Participant identity hand-off and connection model
+
+- Status: Accepted (Phase 2, 2026-12-01)
+- Decision:
+  - Authentication stays in the application's Worker. `connectToRoom(namespace, roomId, request, { id, data })` builds a **new** upgrade request whose internal identity header (`x-durablekit-participant`) is always set by the helper, overwriting any client-supplied value.
+  - Trust boundary: the room Durable Object trusts this header because a Durable Object is reachable only through code holding its binding. Applications must never forward a raw client request to a room stub. This is documented prominently.
+  - A participant (logical identity) has at most **one** live connection. A second connection with the same participant id replaces the first: the old socket closes with 4001 `SESSION_REPLACED`, and `onJoin` runs with `rejoin: true`. Capacity counts participants, not sockets.
+  - Leaving:
+    - a clean client close runs `onLeave` from `webSocketClose`;
+    - abrupt drops can skip `webSocketClose` (F9), so each new instance, and each admission, reconciles `_dk_participants` against live sockets (`ctx.getWebSockets()`) and runs `onLeave` for stale participants.
+  - Connection metadata is a versioned attachment (`{ v: 1, roomId, participantId, connectionId }`, ADR-0012).
+  - Resume tokens and grace periods are Phase 4.
+
+## ADR-0018: Values crossing the RPC boundary are flat JSON
+
+- Status: Accepted (Phase 2, 2026-12-01). Amends ADR-0013.
+- Context: room RPC methods return `RoomResult<RoomInfo>`. In `@cloudflare/workers-types`, a stub method's type is `Rpc.Result<T>`, which distributes over unions and maps non-serializable branches to `never`. While implementing Phase 2:
+  - `metadata: unknown` and `details: unknown` turned the whole stub result into `never`, or silently dropped the success branch. The Worker helpers' structural types still type-checked, because `never` is assignable to anything.
+  - Typing these fields as a recursive `JsonValue` instead made the compiler fail with TS2589 ("excessively deep"), because RPC pipelining types expand recursive types without limit.
+- Decision:
+  - Room `metadata` (`createRoom` and `RoomInfo`) and error `details` (`RoomError` and `ErrorBody`) are `FlatJsonObject`: a flat record of JSON scalars or scalar arrays, at most 4 KiB.
+  - The room validates this at runtime: nested metadata gets `INVALID_REQUEST`.
+  - A type-level test asserts that both `RoomResult` branches survive the RPC mapping on generated stubs. A mutation check confirmed the test fails when a field regresses to `unknown`.
+- Consequence:
+  - Nested room configuration belongs in the room state (`initialState`), not in metadata.
+  - Handler results and event payloads never cross RPC, so they are unaffected and may be any JSON.
+
+## ADR-0015 amendment (2026-12-02): error-code stability starts at the first published release
+
+- Status: Accepted (maintainer decision Q2/S8, Slice 3.1)
+- Change: ADR-0015's rule "codes are never removed, renamed or reused" applies **from the first published npm release**. Before that, the experimental, unpublished code set may change through an ADR.
+- Applied: `DUPLICATE_REQUEST` was removed. `IDEMPOTENCY_CONFLICT` and `REQUEST_RESULT_UNAVAILABLE` were added (ADR-0019). `RATE_LIMITED` is now emitted for one condition (ADR-0019) instead of being only reserved.
+- ADR-0014's pipeline description of `DUPLICATE_REQUEST` (in-flight set, committed-id check) is superseded by ADR-0019. The rest of ADR-0014 still holds.
+
+## ADR-0019: Idempotency v2 — fingerprinted ledger with stored results (Option B)
+
+- Status: Accepted (maintainer approval of S1–S8, 2026-12-02; implemented in Slice 3.1). Design: `docs/SLICE_3_1_DESIGN.md`.
+- Decision:
+  - The idempotency key is `(participantId, requestId)` per room. The fingerprint is SHA-256 of the canonical JSON of `["dk-fp-1", type, raw payload]`.
+  - The ledger `_dk_requests` (schema v2) stores the fingerprint, the encoded result, `result_status` (`stored` / `evicted` / `too-large`), `state_version` and a per-participant `seq`, written in the same transaction as the state change.
+  - Same fingerprint → replay (`replayed: true`, original `stateVersion`, no events). Different fingerprint → `IDEMPOTENCY_CONFLICT`. In-flight duplicate → wait, then decide from SQLite. Rejections are not recorded.
+  - Claims are taken only by the running head of a connection queue, and a claim holder never waits, so the waits cannot deadlock. A replaced connection's in-flight request aborts at the in-transaction re-check (Q8).
+  - **Option B:**
+    - Retention is 10 min (`requestIdRetentionMs`).
+    - The 256 most recent results per participant are replayable. Older ones become tombstones answering `REQUEST_RESULT_UNAVAILABLE` (`evicted`), never re-executed.
+    - At most 4 096 live rows per participant. At that limit `RATE_LIMITED` (`idempotency-ledger-full`) is returned before execution.
+    - Results over 16 KiB commit and are delivered, but are recorded `too-large`.
+    - The three limits are internal constants.
+  - `onMessage(type, { idempotent: false })` opts a type out: not recorded, duplicates re-execute.
+  - Success responses always carry `stateVersion`.
+  - Payloads may nest at most 64 levels.
+  - Migration v1 → v2 is in-place and non-destructive (D10). Legacy rows (no fingerprint) answer `REQUEST_RESULT_UNAVAILABLE` (`legacy`), are never re-executed, are exempt from the cap, and expire by time.
+- Consequences:
+  - B2, B3 and B4 are fixed.
+  - The worst-case ledger size is about 5.2 MiB per participant.
+  - `REQUEST_RESULT_UNAVAILABLE` is a permanent code.
+  - A waiting retry holds its connection's queue until the original settles. There is no timeout until Phase 4.
+
+## ADR-0020: Pipeline hardening — result encoding inside the transaction, isolated queue links
+
+- Status: Accepted (implemented in Slice 3.0; the maintainer recorded Slice 3.0 as complete on 2026-12-02).
+- Decision:
+  - Handler results are strictly JSON-encoded and size-checked (1 MiB frame) inside the transaction. A failure rolls back state, the ledger row and events, and answers `INTERNAL_ERROR`.
+  - Each per-connection queue link waits for its predecessor to settle, never to succeed.
+  - A top-level guard gives every request exactly one response.
+- Consequence: B1 and B1b are fixed. Slice 3.1 keeps both guarantees; its regression tests still pass.
+
+## ADR-0021: Authoritative state sync through per-participant views (Slice 3.2)
+
+- Status: Accepted (2026-12-02, implemented 2026-12-03; design: [SLICE_3_2_DESIGN.md](SLICE_3_2_DESIGN.md), decisions D1–D10)
+- Decision:
+  - Opt-in `sync: { view(state, { id, data }), onMetrics? }`. Raw state is never sent; each participant gets only its own view. Inputs are deep-frozen at runtime; the view must be synchronous, pure and deterministic (documented, not enforceable).
+  - Full snapshots only: `dk:state { stateVersion, state }` after each state-changing commit, `dk:welcome.stateVersion` (always) and `state` (with sync), and the `dk:sync` request. No patches, no replay log, nothing tracked in memory.
+  - Views run after commit, each recipient in its own `try/catch`; a failure costs that recipient its snapshot, never the state. The joiner's welcome view runs inside the join transaction and rejects the join on failure.
+  - Order per connection: response → `dk:state` / `dk:sync-error` → events → close. Replays send no snapshot.
+  - Limits: `maxStateBytes` (default 1 MiB, max 4 MiB, rollback), 1 MiB per sync frame, at most 100 participants in sync rooms, and an 8 MiB per-commit fan-out budget measured after serialization (sender first, then `participantId` ascending; no rollback).
+  - `dk:sync` is rate-limited per participant in memory (capacity 3, refill 1/s), checked on arrival before queueing. Phase 4 replaces it.
+- Consequences: no storage schema change (v2) and no new error codes. Views are the application's access control for state; application events are not filtered. Large views × many participants are outside the supported scale until Phase 5 measurements. Nothing here is verified on Cloudflare production.
+
+## ADR-0023: `dk:sync-error` instead of silence or disconnect for failed snapshots
+
+- Status: Accepted (2026-12-02, Slice 3.2 D3)
+- Decision: when a recipient's snapshot for version N cannot be built (`view-failed`) or is skipped by the fan-out budget (`fanout-budget`), that recipient gets `dk:sync-error { stateVersion: N, code: "INTERNAL_ERROR", reason }` in the `dk:state` slot, followed by its events. The payload never carries error text or state; details go to `onError` (`phase: "sync"`).
+- Consequences: every recipient gets exactly one sync-status frame per state-changing commit, so versions stay gap-free. Silence would hide a stale client; closing the socket would turn a view bug into a reconnect storm.

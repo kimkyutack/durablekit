@@ -28,6 +28,30 @@ Verified in the Phase 1 spike (docs/PLATFORM_SPIKE.md, ADR-0012):
 7. Server broadcasts a versioned event to eligible room members.
 8. Disconnect/reconnect paths update session state with explicit expiry and replay semantics.
 
+## Message pipeline (Phase 2, ADR-0014)
+
+```text
+frame ─▶ size/binary/JSON/envelope checks (sync) ─▶ per-connection FIFO
+      ─▶ pre-checks: handler exists · room open · sender is the current connection
+      ─▶ idempotency (Slice 3.1): fingerprint → claim id inside the queue (or wait) → ledger: replay / conflict / unavailable / limit
+      ─▶ payload parse (sync)
+      ─▶ validate(ctx with read-only snapshot)  ← may await; state can change meanwhile
+      ─▶ critical section (sync, one transactionSync):
+           re-check room/sender/id on latest storage → handler(draft of latest state)
+           → persist state (+stateVersion) → record request id → optional room close
+      ─▶ commit ─▶ response to sender ─▶ queued events ─▶ socket closes (if room closed)
+```
+
+Race-condition strategy:
+
+- No `await` happens inside the critical section.
+- Every decision made during `validate` is re-checked against committed state.
+- The request-id ledger is written in the same transaction as the state change.
+- Duplicates in flight are rejected from an in-memory set.
+- One connection's messages keep their order.
+
+Mutation tests confirm each mechanism is load-bearing: removing it fails the targeted test (Phase 2 report).
+
 ## Storage design guidance
 
 - Keep schema minimal and versioned.
@@ -64,18 +88,18 @@ Do not advertise a fixed max clients-per-room based only on platform maximums. B
 ```text
 spike/                 Phase 1 platform spike (not shipped, not public API; ADR-0010)
 src/
-  core/
-  protocol/
-  room/
-  session/
-  durable-object/
-  testing/
-examples/
-  basic-room/
-  reconnect/
+  index.ts             root entry (`durablekit`)
+  core/                RoomError
+  protocol/            envelope, error codes (`durablekit/protocol`, no Cloudflare imports)
+  room/                defineRoom builder, public types
+  durable-object/      RoomDurableObject, SQLite store + startup check
+  worker/              connectToRoom / createRoom / getRoomInfo / closeRoom
+  session/, testing/   (Phases 4–5)
+examples/              (Phase 5)
 tests/
-  unit/
-  integration/
+  unit/                workerd unit tests (protocol, defineRoom, entry points, type tests)
+  integration/         Phase 1 spike tests
+  room/                Phase 2 room API tests + fixture Worker (tests/room/fixture)
 docs/
 ```
 
