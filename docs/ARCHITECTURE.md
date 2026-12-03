@@ -31,7 +31,10 @@ Verified in the Phase 1 spike (docs/PLATFORM_SPIKE.md, ADR-0012):
 ## Message pipeline (Phase 2, ADR-0014)
 
 ```text
-frame ─▶ size/binary/JSON/envelope checks (sync) ─▶ per-connection FIFO
+frame ─▶ size/binary/JSON/envelope checks (sync)
+      ─▶ dk:sync only, sync rooms only: token bucket (memory only; empty → RATE_LIMITED, never queued)
+      ─▶ per-connection FIFO
+      ─▶ dk:sync (sync rooms): room open · current connection → read state → view → response (read-only)
       ─▶ pre-checks: handler exists · room open · sender is the current connection
       ─▶ idempotency (Slice 3.1): fingerprint → claim id inside the queue (or wait) → ledger: replay / conflict / unavailable / limit
       ─▶ payload parse (sync)
@@ -39,7 +42,10 @@ frame ─▶ size/binary/JSON/envelope checks (sync) ─▶ per-connection FIFO
       ─▶ critical section (sync, one transactionSync):
            re-check room/sender/id on latest storage → handler(draft of latest state)
            → persist state (+stateVersion) → record request id → optional room close
-      ─▶ commit ─▶ response to sender ─▶ queued events ─▶ socket closes (if room closed)
+      ─▶ commit ─▶ response to sender
+      ─▶ snapshot fan-out (sync rooms, state changed; same synchronous turn, no await)
+      ─▶ per recipient: dk:state or dk:sync-error ─▶ its queued events
+      ─▶ socket closes (if room closed)
 ```
 
 Race-condition strategy:
@@ -51,6 +57,92 @@ Race-condition strategy:
 - One connection's messages keep their order.
 
 Mutation tests confirm each mechanism is load-bearing: removing it fails the targeted test (Phase 2 report).
+
+## State synchronization (Slice 3.2, ADR-0021)
+
+Opt-in through `sync: { view(state, { id, data }) }`. Design: [SLICE_3_2_DESIGN.md](SLICE_3_2_DESIGN.md). Everything below is verified locally (workerd + SQLite under Vitest), not on Cloudflare.
+
+### Pipeline
+
+```text
+transactionSync: hook → JSON.stringify → maxStateBytes check → writeState (+stateVersion)
+                 → response frame + ledger row → capture recipients (participant rows)
+commit
+  → response to the sender
+  → fan-out (only if the state JSON changed):
+      parse committed JSON once → deep-freeze
+      order: sender first, then participantId ascending (fixed, never rotated)
+      for each recipient (own try/catch):
+        budget exhausted? → dk:sync-error "fanout-budget", view NOT called
+        else freeze { id, data } (fresh parse) → view → strict JSON → frame
+             frame > 1 MiB or view failed → dk:sync-error "view-failed"
+             used + frame ≤ 8 MiB         → dk:state
+             otherwise                    → discard frame, dk:sync-error "fanout-budget", exhausted
+  → send, recipient by recipient: sync-status frame, then that recipient's events
+  → onMetrics (after every send)
+```
+
+- **Views run after commit.** A view failure costs only that recipient its snapshot. The state, the ledger row and the response are already committed, and nothing is rolled back. The one exception is the joiner's own welcome view: it runs inside the join transaction, and a failure rejects the join with 4500.
+- **Snapshots are computed from SQLite**, not from memory, so eviction and hibernation lose nothing. Snapshots are always complete; there are no patches and no replay log.
+- **No `await`** happens between commit and the last send, so the next transition cannot commit until this one's frames are queued. Each connection sees exactly one sync-status frame (`dk:state` or `dk:sync-error`) per state-changing commit, with strictly increasing versions.
+
+### Per-participant isolation
+
+- Each frame is built for one participant and sent only to that participant's current connection (captured inside the transaction). Frames are never shared, cached, stored or logged, and are never passed to `onError`.
+- `dk:sync` returns only the requester's own view; the client cannot name another participant.
+- Application events from `ctx.broadcast` / `ctx.sendTo` are **not** filtered by views.
+
+### Frozen view inputs
+
+- The committed state is parsed once per commit and deep-frozen. It is shared by every recipient of that commit.
+- `participant` and `participant.data` are rebuilt from the stored JSON for every call and deep-frozen.
+- What freezing guarantees: whatever a view does, its inputs do not change. So a view cannot alter what the next recipient's view sees, cannot carry data into its next call through `data`, and cannot reach the authoritative state, which is SQLite text.
+- What freezing does **not** guarantee: that a mutation attempt throws.
+  - In strict-mode code, an assignment, `push` or `delete` on a frozen object throws `TypeError`. The SDK reports that as a view failure for that participant (`dk:sync-error`, `onError` with `phase: "sync"`).
+  - In sloppy-mode code, the same assignment is **silently ignored**. Nothing changes, but no failure is reported, and the view carries on with values it did not write.
+  - Some operations never throw, even in strict mode. For example, `Reflect.set` returns `false`.
+- **Recommendation:** write views in strict mode. ES modules, which is how Workers code is normally written and bundled, are always strict. Code that is not compiled as a module should start with `"use strict"`. The SDK adds no mutation-detection proxies.
+
+### Fan-out limits
+
+| Limit                                             | Bounds                                                                   | Does not bound                                             |
+| ------------------------------------------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------- |
+| ≤ 100 participants per sync room                  | number of view calls per commit                                          | CPU of one view                                            |
+| 8 MiB per-commit budget (`MAX_SYNC_FANOUT_BYTES`) | cumulative bytes of sent `dk:state` frames, measured after serialization | view CPU (a frame's size is known only after its view ran) |
+| 1 MiB per frame (`MAX_SYNC_FRAME_BYTES`)          | one welcome, `dk:state` or `dk:sync` frame                               | view CPU                                                   |
+| `maxStateBytes` (default 1 MiB, max 4 MiB)        | stored state; a larger state rolls the transition back                   | —                                                          |
+
+- The order is fixed: sender first, then `participantId` ascending. When views are consistently large, the same participants (the highest ids) are skipped on every commit. This starvation risk is accepted and documented, and those clients fall back to `dk:sync`.
+- The view whose frame would overflow the budget has already run. Its frame is discarded, so the bytes sent never exceed 8 MiB. No view is called for later recipients.
+- `onError` gets one report per commit that hits the budget.
+
+### Failure isolation and event delivery
+
+- Each recipient's view, encoding and size check run in their own `try/catch`. Errors go through `#report`, which also catches an exception thrown by `onError`. Sends go through `#safeSend`, which catches a throwing `ws.send`. So a failing view, `onError` or socket for one recipient cannot stop the others.
+- A recipient that gets `dk:sync-error` still receives its application events, in the normal slot after the sync-status frame.
+- Order on one connection: response (sender only) → `dk:state` or `dk:sync-error` → events → close 4410 if the transition closed the room. Replays, rejected requests and rolled-back transitions send no snapshot.
+
+### `dk:sync` and the token bucket
+
+- `dk:sync` is read-only. It runs no transaction and no hook, and it does not touch the ledger or the in-flight map. It is queued in the connection's FIFO, so it reflects every earlier commit from that connection.
+- **Token bucket (interim, until Phase 4):** one bucket per `participantId`. Capacity is 3, it starts full, refills 1 token per second, and each `dk:sync` costs 1. The values are internal constants, not configuration.
+- **Check order:**
+  1. **On arrival:** the frame checks (size, envelope).
+  2. **On arrival:** the token check, using memory only. With no token, the request gets `RATE_LIMITED` (`details.reason: "sync-rate-limited"`, `retryAfterMs`) at once. It is never queued and makes no SQLite read, no view call and no ledger access.
+  3. **In the queue:** connection authorization (`#checkActive`: room open, sender is the participant's current connection).
+  4. **In the queue:** read the state, call the view, respond.
+- **So rate-limit rejection takes precedence over connection authorization.** A late `dk:sync` from a **replaced** connection:
+  - with no token left, gets `RATE_LIMITED`;
+  - with a token left, **spends it**, with no refund, and then gets `FORBIDDEN` in the queue.
+
+  Either way it **never runs the view or returns a snapshot**. The server has already closed a replaced socket with 4001, so in practice the client usually does not receive either reply.
+
+- The bucket is keyed by participant, so reconnecting, being replaced, or leaving and rejoining does not reset it while the object stays in memory. Participants have independent buckets.
+- Limitations:
+  - The buckets live in memory, so eviction, hibernation or a restart resets every one of them to full.
+  - A `RATE_LIMITED` reply can arrive before responses to requests still queued on the same connection. This matches envelope errors; match responses by `id`.
+  - Other message types have no rate limit yet (Phase 4).
+- Rooms without `sync` never touch a bucket. There, `dk:sync` gets `UNKNOWN_MESSAGE_TYPE` from the queue, exactly as before Slice 3.2.
 
 ## Storage design guidance
 
@@ -92,7 +184,7 @@ src/
   core/                RoomError
   protocol/            envelope, error codes (`durablekit/protocol`, no Cloudflare imports)
   room/                defineRoom builder, public types
-  durable-object/      RoomDurableObject, SQLite store + startup check
+  durable-object/      RoomDurableObject, SQLite store + startup check, deep-freeze, dk:sync token bucket
   worker/              connectToRoom / createRoom / getRoomInfo / closeRoom
   session/, testing/   (Phases 4–5)
 examples/              (Phase 5)

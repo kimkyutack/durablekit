@@ -141,8 +141,9 @@ TypeScript's `DeepReadonly` disappears at runtime, so the SDK freezes the actual
 
 - **Deep freeze** is iterative (no recursion, like the 3.1 canonicalizer). It freezes every object and array reachable from the root. Inputs come from `JSON.parse`, so there are no getters, prototypes with state, or cycles to worry about.
 - **A mutation is a view failure for that participant only.**
-  - In strict-mode code (every ES module, which is how Workers code is written) assigning to a frozen property throws `TypeError`. That becomes a view failure (§9): that participant gets `dk:sync-error`, and the remaining views run normally.
-  - In sloppy-mode code the assignment is silently ignored. The object still does not change, so there is no corruption, but no failure is reported either. This is documented.
+  - In strict-mode code, assigning to a frozen property throws `TypeError`. ES modules are always strict, and Workers code is normally written as modules. The error becomes a view failure (§9): that participant gets `dk:sync-error`, and the remaining views run normally.
+  - In sloppy-mode code the assignment is silently ignored. The object still does not change, so there is no corruption, but no failure is reported either. Some operations never throw even in strict mode (`Reflect.set` returns `false`).
+  - So the guarantee is "inputs do not change", **not** "every mutation attempt throws". Strict mode is the recommended development environment, and no mutation-detection proxy is added.
 - **What freezing protects:**
   - The next recipient's view always sees unmodified state, so one view cannot leak data into, or alter, another participant's snapshot.
   - `participant.data` cannot be altered by a view, so it cannot carry data from one call into the next.
@@ -762,9 +763,9 @@ Kept unchanged and re-tested:
     - 47 `RATE_LIMITED` replies arrive **before** the blocking request's response (answered on arrival, never queued);
     - after the block releases, exactly 3 `dk:sync` responses with state arrive in FIFO order after it;
     - the view runs exactly 3 times.
-51. Replacement keeps the bucket: drain the bucket on connection 1, rejoin as the same participant (connection 2) → the first `dk:sync` on connection 2 gets `RATE_LIMITED`. Leaving and rejoining within the refill window also does not reset it. An in-flight `dk:sync` from the replaced connection still gets `FORBIDDEN` (Q8 unchanged).
+51. Replacement keeps the bucket: drain the bucket on connection 1, rejoin as the same participant (connection 2) → the first `dk:sync` on connection 2 gets `RATE_LIMITED`. Leaving and rejoining within the refill window also does not reset it. An in-flight `dk:sync` from the replaced connection, sent while a token is left, spends the token and still gets `FORBIDDEN` (Q8 unchanged); it never runs a view. As implemented, the token check (on arrival) precedes connection authorization (in the queue), so with an empty bucket such a frame gets `RATE_LIMITED` instead. The test drives the stale connection through an injected socket, because the real replaced socket is already closed.
 52. Independent buckets: participant A drains its bucket; participant B's 3 immediate `dk:sync` calls all succeed.
-53. No sync configured: 10 rapid `dk:sync` calls all get `UNKNOWN_MESSAGE_TYPE` (not `RATE_LIMITED`); no bucket is created.
+53. No sync configured: 10 rapid `dk:sync` calls all get `UNKNOWN_MESSAGE_TYPE` (not `RATE_LIMITED`). As implemented, the test proves only this observable behaviour. It does not directly verify that no bucket entry is created, because the bucket map is private. That follows from the code: the arrival check requires `sync` to be configured.
 
 **Durability and hibernation**
 

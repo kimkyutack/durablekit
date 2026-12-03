@@ -171,6 +171,7 @@ Client rules:
 - The response arrives **before** the `dk:state` for the same commit. Wait for `dk:state` with a version ≥ the response's `stateVersion` before assuming the local state reflects it.
 - `dk:sync` is not idempotent and not recorded: re-sending an id returns the current snapshot.
 - `dk:sync` is rate-limited per participant: a burst of 3, then 1 per second. Excess requests get `RATE_LIMITED` with `details: { reason: "sync-rate-limited", retryAfterMs }`. The limiter is in memory and resets when the room object restarts.
+- The rate limit is checked on arrival, **before** the connection is authorized. A `dk:sync` sent on a connection that has meanwhile been replaced spends a token if one is left (no refund), then gets `FORBIDDEN`; with no token left, it gets `RATE_LIMITED`. Either way it never returns a snapshot.
 - Without `sync`, `dk:sync` gets `UNKNOWN_MESSAGE_TYPE` and no snapshot frames are sent.
 
 ## Ordering and delivery

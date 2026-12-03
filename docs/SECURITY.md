@@ -53,7 +53,8 @@ Do not open public issues for exploitable vulnerabilities. Until a private repor
 - **Views are your access control for state.** The SDK sends no raw state; each participant receives only what `sync.view` returns for it, and frames built for one participant are never sent to another. A view that returns a secret leaks it, and the SDK cannot detect that. Never write `view: (state) => state`.
 - **Application events are not filtered by views.** `ctx.broadcast` and `ctx.sendTo` send exactly what the handler gives them. Keep secrets in state and expose them only through views.
 - Clients cannot write state through sync: `dk:sync` is read-only, client-sent `dk:state` is rejected, and view output never flows back.
-- View inputs are deep-frozen, so one view cannot alter another participant's snapshot. Views must still not read time, randomness, globals, or perform I/O (the contract cannot be enforced).
+- View inputs (state, `participant`, `participant.data`) are deep-frozen, so one view cannot alter what another participant's view sees. A mutation attempt is **not** guaranteed to throw: in sloppy-mode code it is silently ignored, and the SDK reports nothing. Write views in strict mode (ES modules always are). Views must still not read time, randomness or globals, or perform I/O; this contract cannot be enforced.
+- A replaced connection cannot obtain a snapshot through `dk:sync`. Its late frames can still consume the participant's rate-limit tokens before being refused.
 - Resource bounds: `maxStateBytes`, 1 MiB per sync frame, 100 participants per sync room, an 8 MiB per-commit fan-out budget and an in-memory `dk:sync` rate limit. The CPU of a single view is **not** bounded by the SDK; a slow synchronous view blocks the whole room.
 
 ## Scope boundary
