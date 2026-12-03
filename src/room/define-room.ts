@@ -24,6 +24,8 @@ export const MIN_STATE_BYTES = 1024;
 export const MAX_STATE_BYTES_LIMIT = 4 * 1024 * 1024;
 /** Participant cap for sync-enabled rooms until platform verification (D9). */
 export const MAX_SYNC_PARTICIPANTS = 100;
+/** Upper bound for `reconnectGraceMs` (1 hour, SLICE_3_3_DESIGN D12). */
+export const MAX_RECONNECT_GRACE_MS = 60 * 60 * 1000;
 
 /** Class generated for a room definition; export a subclass of it from your Worker. */
 export type RoomDurableObjectClass<State, Data, Env> = new (
@@ -122,6 +124,28 @@ export function defineRoom<State, Data = unknown, Env = Cloudflare.Env, View = u
     throw new TypeError("initialState must be a function.");
   }
   const sync = resolveSync(options.sync);
+  if (options.onDisconnect !== undefined && typeof options.onDisconnect !== "function") {
+    throw new TypeError("onDisconnect must be a function.");
+  }
+  const requestIdRetentionMs = integerOption(
+    "requestIdRetentionMs",
+    options.requestIdRetentionMs,
+    DEFAULT_REQUEST_ID_RETENTION_MS,
+    MAX_REQUEST_ID_RETENTION_MS,
+  );
+  const reconnectGraceMs = integerOption(
+    "reconnectGraceMs",
+    options.reconnectGraceMs,
+    0,
+    MAX_RECONNECT_GRACE_MS,
+    0,
+  );
+  // D12: a resumed session must still be able to retry its last requests idempotently.
+  if (reconnectGraceMs > requestIdRetentionMs) {
+    throw new TypeError(
+      `reconnectGraceMs (${String(reconnectGraceMs)}) must not exceed requestIdRetentionMs (${String(requestIdRetentionMs)}).`,
+    );
+  }
   const handlers = new Map<string, InternalMessageHandler<State, Data, Env>>();
   const resolved: ResolvedRoomDefinition<State, Data, Env> = {
     initialState: options.initialState,
@@ -137,12 +161,8 @@ export function defineRoom<State, Data = unknown, Env = Cloudflare.Env, View = u
       DEFAULT_MAX_MESSAGE_BYTES,
       MAX_MESSAGE_BYTES_LIMIT,
     ),
-    requestIdRetentionMs: integerOption(
-      "requestIdRetentionMs",
-      options.requestIdRetentionMs,
-      DEFAULT_REQUEST_ID_RETENTION_MS,
-      MAX_REQUEST_ID_RETENTION_MS,
-    ),
+    requestIdRetentionMs,
+    reconnectGraceMs,
     maxStateBytes: integerOption(
       "maxStateBytes",
       options.maxStateBytes,
@@ -153,6 +173,7 @@ export function defineRoom<State, Data = unknown, Env = Cloudflare.Env, View = u
     sync,
     onJoin: options.onJoin,
     onLeave: options.onLeave,
+    onDisconnect: options.onDisconnect,
     onError: options.onError ?? defaultOnError,
     handlers,
   };

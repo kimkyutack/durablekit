@@ -23,6 +23,7 @@ export type {
   DeepReadonly,
   ErrorInfo,
   HandlerContext,
+  DisconnectContext,
   JoinContext,
   LeaveContext,
   MessageDefinition,

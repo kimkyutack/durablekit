@@ -137,7 +137,7 @@ I. finally: inFlight.delete(key); settle            (always, also after errors; 
 
 **Two connections.** This only happens through replacement, since a session has one current connection; see §4.
 
-**Different payload, same id, while the original is in flight.** `IDEMPOTENCY_CONFLICT` immediately. The conflict is judged against the in-flight fingerprint even if the original later fails, because the request id was already in use with another payload at that moment. This is documented.
+**Different payload, same id, while the original is in flight.** `IDEMPOTENCY_CONFLICT` immediately. The conflict is judged against the in-flight fingerprint even if the original later fails, because the request id was already in use with another payload at that moment. This is documented. _(Amended in Slice 3.3, D11: this holds only while the original runs on the participant's current connection. If that connection was replaced, the new connection takes over the id instead; see PROTOCOL.md › Connection replacement.)_
 
 ## 4. Replacement while a request is in flight (B2 + Q8)
 
@@ -152,6 +152,8 @@ t3  conn1: X finishes validate → G: re-check "connection current?" ✗ → abo
 t4  conn2: X' wakes → GOTO A ✓ … E: no ledger row (X never committed) → F → G → commit
       → response {ok:true, …} on conn2. Applied exactly once.
 ```
+
+_(Amended in Slice 3.3, D11, all rooms: at t2, X' no longer waits for conn1's claim. It takes the claim over, finds no ledger row in E and commits. X still aborts at its re-check at t3, so the outcome, applied exactly once, is the same.)_
 
 Variant: X committed before t1. Admission and the critical section are both synchronous, so they cannot interleave; X either fully committed before the replacement or reaches its re-check after it.
 

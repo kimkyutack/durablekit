@@ -38,7 +38,12 @@ export interface RoomInfo {
   readonly maxParticipants: number;
   /** Application metadata supplied to `createRoom`, or `null`. */
   readonly metadata: FlatJsonObject | null;
+  /** Seats: connected participants plus disconnected ones still within their grace period. */
   readonly participantCount: number;
+  /** Participants whose current connection is open. Equals `participantCount` when grace is 0. */
+  readonly connectedCount: number;
+  /** Sockets that are open but have not completed the `dk:hello` handshake (grace > 0 only). */
+  readonly pendingCount: number;
   /** Increments on every committed state change. */
   readonly stateVersion: number;
 }
@@ -68,6 +73,10 @@ export interface Participant<Data = unknown> {
   readonly connectionId: string;
   readonly joinedAt: number;
   readonly data: Data;
+  /** `false` while the participant is disconnected within its grace period (grace > 0 only). */
+  readonly connected: boolean;
+  /** When the connection was lost, while `connected` is `false`; otherwise `null`. */
+  readonly disconnectedAt: number | null;
 }
 
 interface BaseContext<Data, Env> {
@@ -120,14 +129,37 @@ export interface HandlerContext<State, Data, Env> extends MutationContext<State,
 
 export interface JoinContext<State, Data, Env> extends MutationContext<State, Data, Env> {
   readonly participant: Participant<Data>;
-  /** `true` when this participant replaced their own earlier connection. */
+  /**
+   * `true` when this participant already held a seat before this admission: a replaced
+   * connection, a resumed session, or (grace > 0) a token-less takeover of the seat.
+   */
   readonly rejoin: boolean;
+  /**
+   * `true` only when the client proved continuity with a valid resume token (grace > 0).
+   * Implies `rejoin`. Throw in `onJoin` when `rejoin && !resumed` to refuse token-less takeovers.
+   */
+  readonly resumed: boolean;
+}
+
+/** Context for `onDisconnect` (rooms with `reconnectGraceMs > 0`). */
+export interface DisconnectContext<State, Data, Env> extends MutationContext<State, Data, Env> {
+  /** The participant as it was before the disconnect (`connected: true`). */
+  readonly participant: Participant<Data>;
+  /** `closed`: close frame; `error`: socket error; `stale`: found without a live socket. */
+  readonly cause: "closed" | "error" | "stale";
+  /** When the seat is released unless the participant reconnects (`now + reconnectGraceMs`). */
+  readonly expiresAt: number;
 }
 
 export interface LeaveContext<State, Data, Env> extends MutationContext<State, Data, Env> {
   readonly participant: Participant<Data>;
-  /** `disconnected`: the socket closed or errored. `stale`: found without a live socket. */
-  readonly reason: "disconnected" | "stale";
+  /**
+   * - `left`: the client sent `dk:leave`.
+   * - `expired`: the reconnect grace period ended (grace > 0).
+   * - `disconnected`: the socket closed or errored (grace 0).
+   * - `stale`: found without a live socket (grace 0).
+   */
+  readonly reason: "left" | "expired" | "disconnected" | "stale";
 }
 
 export interface MessageDefinition<State, Data, Env, Payload, Validated, Result> {
@@ -173,7 +205,17 @@ export interface MessageDefinition<State, Data, Env, Payload, Validated, Result>
  */
 export interface ErrorInfo {
   readonly phase:
-    "startup" | "create" | "payload" | "validate" | "handler" | "join" | "leave" | "sync";
+    | "startup"
+    | "create"
+    | "payload"
+    | "validate"
+    | "handler"
+    | "join"
+    | "leave"
+    | "sync"
+    | "handshake"
+    | "disconnect"
+    | "alarm";
   readonly type?: string;
   readonly requestId?: string;
   readonly participantId?: string;
@@ -262,8 +304,21 @@ export interface RoomOptions<State, Data, Env, View = unknown> {
   readonly requestIdRetentionMs?: number;
   /** Synchronous; runs when a participant is admitted. Throw `RoomError` to reject the join. */
   readonly onJoin?: (ctx: JoinContext<State, Data, Env>) => SyncResult;
-  /** Synchronous; runs when a participant's connection ends. */
+  /** Synchronous; runs when a participant's membership ends (see `LeaveContext.reason`). */
   readonly onLeave?: (ctx: LeaveContext<State, Data, Env>) => SyncResult;
+  /**
+   * Synchronous, grace > 0 only: runs when a connected participant's socket is lost. The
+   * seat and state are kept until the participant reconnects or the grace period ends
+   * (`onLeave` reason `expired`). If it throws, the participant is still marked disconnected.
+   */
+  readonly onDisconnect?: (ctx: DisconnectContext<State, Data, Env>) => SyncResult;
+  /**
+   * Experimental. How long a lost participant keeps its seat (milliseconds, 0 – 3 600 000,
+   * at most `requestIdRetentionMs`). Default `0`: a disconnect ends the membership at once,
+   * exactly as before. With a positive value clients must send `dk:hello` as their first
+   * frame and can resume with the token from `dk:welcome.resume` (docs/PROTOCOL.md › Handshake).
+   */
+  readonly reconnectGraceMs?: number;
   /** Receives unexpected errors (never sent to clients). Defaults to a one-line console.error. */
   readonly onError?: (error: unknown, info: ErrorInfo) => void;
   /**

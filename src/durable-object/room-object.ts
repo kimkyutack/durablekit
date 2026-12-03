@@ -2,8 +2,13 @@ import { DurableObject } from "cloudflare:workers";
 
 import { RoomError } from "../core/room-error.js";
 import {
+  HANDSHAKE_CLOSE_REASONS,
+  HELLO_TIMEOUT_MS,
+  LEAVE_MESSAGE_TYPE,
+  MAX_HELLO_BYTES,
   MAX_SYNC_FRAME_BYTES,
   MESSAGE_TYPE_PATTERN,
+  RESUME_TOKEN_PATTERN,
   REQUEST_ID_PATTERN,
   RESERVED_TYPE_PREFIX,
   SYNC_REQUEST_TYPE,
@@ -11,9 +16,11 @@ import {
   eventMessage,
   PROTOCOL_VERSION,
   parseClientRequest,
+  parseHello,
   type ClientRequest,
   type ErrorBody,
   type FlatJsonObject,
+  type ResumeInfo,
   type SyncErrorPayload,
   type WelcomePayload,
 } from "../protocol/envelope.js";
@@ -27,6 +34,7 @@ import {
 import type {
   BroadcastOptions,
   CreateRoomOptions,
+  DisconnectContext,
   ErrorInfo,
   HandlerContext,
   JoinContext,
@@ -40,6 +48,7 @@ import type {
 } from "../room/types.js";
 import { deepFreeze } from "./deep-freeze.js";
 import { requestFingerprint, sameFingerprint } from "./fingerprint.js";
+import { generateResumeToken, hashResumeToken, sameTokenHash } from "./resume-token.js";
 import { openRoomStore, type ParticipantRow, type RoomRow, type RoomStore } from "./room-store.js";
 import { SyncRateLimiter } from "./sync-rate.js";
 
@@ -67,6 +76,18 @@ export const MAX_STORED_RESULT_BYTES = 16 * 1024;
 /** Cumulative bytes of `dk:state` frames one commit may send (D9, SLICE_3_2_DESIGN §8.5). */
 export const MAX_SYNC_FANOUT_BYTES = 8 * 1024 * 1024;
 const SOCKET_TAG = "dk";
+/** Tag of sockets accepted only to deliver an admission error (never participants). */
+const REJECTED_SOCKET_TAG = "dk-rejected";
+/** Most sockets per room that may wait for `dk:hello` at once (D26). */
+export const MAX_PENDING_CONNECTIONS = 64;
+/** Delay before a failed lifecycle write is repaired by the alarm (D3, D28). */
+const REPAIR_DELAY_MS = 1000;
+/** `setAlarm` retry back-off (D28): 6 attempts, then wait for the next event. */
+const ALARM_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 16_000, 32_000] as const;
+/** Upper bound of the back-off after failed alarm runs. */
+const MAX_ALARM_BACKOFF_MS = 32_000;
+/** Runtime self-check (D21): a grace period overdue by this much without an alarm run is reported. */
+const ALARM_OVERDUE_REPORT_MS = 60_000;
 
 /** Internal, type-erased message handler (see define-room.ts). */
 export interface InternalMessageHandler<State, Data, Env> {
@@ -100,33 +121,75 @@ export interface ResolvedRoomDefinition<State, Data, Env> {
   readonly maxParticipants: number;
   readonly maxMessageBytes: number;
   readonly requestIdRetentionMs: number;
+  /** 0 = single-phase admission, no tokens; > 0 = handshake and grace period (Slice 3.3). */
+  readonly reconnectGraceMs: number;
   readonly maxStateBytes: number;
   readonly sync: ResolvedSyncOptions | undefined;
   readonly onJoin: ((ctx: JoinContext<State, Data, Env>) => unknown) | undefined;
   readonly onLeave: ((ctx: LeaveContext<State, Data, Env>) => unknown) | undefined;
+  readonly onDisconnect: ((ctx: DisconnectContext<State, Data, Env>) => unknown) | undefined;
   readonly onError: (error: unknown, info: ErrorInfo) => void;
   readonly handlers: ReadonlyMap<string, InternalMessageHandler<State, Data, Env>>;
 }
 
-interface ConnectionAttachmentV1 {
-  readonly v: 1;
+/** An admitted connection (attachment v2 `active`, or any v1 attachment). */
+interface ActiveAttachment {
+  readonly phase: "active";
   readonly roomId: string;
   readonly participantId: string;
   readonly connectionId: string;
 }
 
-function parseAttachment(value: unknown): ConnectionAttachmentV1 | null {
+/**
+ * A connection waiting for `dk:hello` (grace > 0). Holds the Worker-authenticated identity
+ * so the handshake survives hibernation; nothing about it is in SQLite (D26).
+ */
+interface PendingAttachment {
+  readonly phase: "pending";
+  readonly roomId: string;
+  readonly participantId: string;
+  readonly connectionId: string;
+  readonly dataJson: string;
+  readonly helloDeadline: number;
+}
+
+type ConnectionAttachment = ActiveAttachment | PendingAttachment;
+
+function activeAttachment(
+  roomId: string,
+  participantId: string,
+  connectionId: string,
+): Record<string, unknown> {
+  return { v: 2, phase: "active", roomId, participantId, connectionId };
+}
+
+function parseAttachment(value: unknown): ConnectionAttachment | null {
   if (typeof value !== "object" || value === null) return null;
   const a = value as Record<string, unknown>;
   if (
-    a.v !== 1 ||
     typeof a.roomId !== "string" ||
     typeof a.participantId !== "string" ||
     typeof a.connectionId !== "string"
   ) {
     return null;
   }
-  return { v: 1, roomId: a.roomId, participantId: a.participantId, connectionId: a.connectionId };
+  const ids = { roomId: a.roomId, participantId: a.participantId, connectionId: a.connectionId };
+  // v1 attachments were written by code before Slice 3.3: always admitted connections.
+  if (a.v === 1 || (a.v === 2 && a.phase === "active")) return { phase: "active", ...ids };
+  if (
+    a.v === 2 &&
+    a.phase === "pending" &&
+    typeof a.dataJson === "string" &&
+    typeof a.helloDeadline === "number"
+  ) {
+    return { phase: "pending", ...ids, dataJson: a.dataJson, helloDeadline: a.helloDeadline };
+  }
+  return null;
+}
+
+function parseActive(socket: WebSocket): ActiveAttachment | null {
+  const attachment = parseAttachment(socket.deserializeAttachment());
+  return attachment?.phase === "active" ? attachment : null;
 }
 
 const encoder = new TextEncoder();
@@ -233,6 +296,9 @@ class AbortTransition extends Error {
   }
 }
 
+/** A lifecycle fence that found nothing to do (no-op, no hook). */
+const FENCED: ErrorBody = { code: "FORBIDDEN", message: "The transition no longer applies." };
+
 type LedgerDecision =
   | { readonly kind: "none" }
   | { readonly kind: "replay"; readonly frame: string }
@@ -240,6 +306,10 @@ type LedgerDecision =
 
 interface InFlightClaim {
   readonly fingerprint: Uint8Array;
+  /** The holder's connection: a waiter takes over a claim of a non-current connection (D11). */
+  readonly connectionId: string;
+  /** Identity of this claim, so a superseded holder's release cannot remove its successor. */
+  readonly token: symbol;
   /** Settles when the claiming request finishes, committed or not. */
   readonly settled: Promise<void>;
 }
@@ -259,6 +329,10 @@ interface Outbox {
   /** The committed state, when this transition changed it and the room configures `sync`. */
   sync: { readonly stateJson: string; readonly stateVersion: number } | null;
 }
+
+type LifecycleResult =
+  | { readonly ok: true; readonly outbox: Outbox | null; readonly frame: string | null }
+  | { readonly ok: false; readonly error: ErrorBody };
 
 /** Who is ordered first in, or left out of, a commit's snapshot fan-out. */
 interface FlushOptions {
@@ -300,6 +374,25 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
   readonly #inFlight = new Map<string, InFlightClaim>();
   /** Interim `dk:sync` token buckets, per participant, in memory only (D10). */
   readonly #syncRate = new SyncRateLimiter();
+  /** Pending connections whose `dk:hello` arrived in time and is being decided (D30). */
+  readonly #deciding = new Set<string>();
+  /** Per pending connection: the handshake-timeout backstop timer (D26). */
+  readonly #handshakeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Serializes alarm recomputation; each step reads the wanted time when it runs (D20). */
+  #alarmChain: Promise<void> = Promise.resolve();
+  /** The alarm time last written (`null` = deleted), or `undefined` when unknown. */
+  #alarmWritten: number | null | undefined = undefined;
+  /** `setAlarm` retry state (D28). */
+  #alarmRetries = 0;
+  #alarmRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Consecutive alarm runs that failed; delays the next run (no tight loop on bad storage). */
+  #alarmFailures = 0;
+  #alarmFloor: number | null = null;
+  /** Earliest wanted repair run after a failed lifecycle write; an optimization only (D28). */
+  #repairAt: number | null = null;
+  /** Runtime self-check of alarm dispatch (D21). */
+  #alarmHandlerRan = false;
+  #alarmOverdueReported = false;
 
   constructor(
     ctx: DurableObjectState,
@@ -308,18 +401,46 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
   ) {
     super(ctx, env);
     this.#def = definition;
+    // D21: the SDK owns alarm(). An own, non-writable, non-configurable property is found
+    // before any subclass prototype method, so an override cannot take the slot.
+    Object.defineProperty(this, "alarm", {
+      value: (): Promise<void> => this.#runAlarm(),
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+    for (
+      let proto: unknown = Object.getPrototypeOf(this);
+      proto !== null && proto !== RoomDurableObject.prototype;
+      proto = Object.getPrototypeOf(proto)
+    ) {
+      if (Object.prototype.hasOwnProperty.call(proto, "alarm")) {
+        this.#report(
+          new TypeError("alarm() is owned by DurableKit; the subclass override is ignored."),
+          { phase: "startup" },
+        );
+        break;
+      }
+    }
     const opened = openRoomStore(ctx.storage);
     if (opened.ok) {
       this.#store = opened.store;
       try {
         this.#reconcileParticipants();
+        this.#closeTimedOutHandshakes(Date.now());
       } catch (error) {
         this.#report(error, { phase: "startup" });
       }
+      this.#scheduleAlarm();
     } else {
       this.#store = null;
       this.#report(new Error(opened.reason), { phase: "startup" });
     }
+  }
+
+  /** Owned by DurableKit (D21); replaced per instance by the constructor. Never throws. */
+  override alarm(): Promise<void> {
+    return this.#runAlarm();
   }
 
   // ------------------------------------------------------------------ RPC methods
@@ -388,6 +509,8 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
   getRoomInfo(): RoomResult<RoomInfo> {
     const store = this.#store;
     if (store === null) return fail("STORAGE_UNAVAILABLE");
+    // D28: the info paths observe seats, so they repair stale rows first (guarded).
+    this.#tryReconcile();
     const room = store.getRoom();
     return room === null ? fail("ROOM_NOT_FOUND") : { ok: true, value: this.#info(room) };
   }
@@ -406,11 +529,16 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
       store.closeRoom(Date.now(), reason ?? null);
     });
     this.#closeAllSockets();
+    this.#scheduleAlarm();
     return this.getRoomInfo();
   }
 
   // ------------------------------------------------------------------ admission
 
+  /**
+   * WebSocket admission. Never throws to the Worker (D2): an unexpected failure is reported
+   * (`phase: "join"`) and the client gets an `INTERNAL_ERROR` frame and close 4500.
+   */
   override fetch(request: Request): Response {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return Response.json(
@@ -418,6 +546,29 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
         { status: httpStatusFor("UPGRADE_REQUIRED") },
       );
     }
+    const pair: { client: WebSocket | null; server: WebSocket | null } = {
+      client: null,
+      server: null,
+    };
+    try {
+      return this.#admit(request, pair);
+    } catch (error) {
+      this.#report(error, { phase: "join" });
+      try {
+        if (pair.server !== null) {
+          return this.#rejectAccepted(pair.client, pair.server, errorBody("INTERNAL_ERROR"));
+        }
+        return this.#rejectUpgrade(errorBody("INTERNAL_ERROR"));
+      } catch {
+        return Response.json(
+          { error: errorBody("INTERNAL_ERROR") },
+          { status: httpStatusFor("INTERNAL_ERROR") },
+        );
+      }
+    }
+  }
+
+  #admit(request: Request, pair: { client: WebSocket | null; server: WebSocket | null }): Response {
     const store = this.#store;
     if (store === null) return this.#rejectUpgrade(errorBody("STORAGE_UNAVAILABLE"));
 
@@ -431,31 +582,110 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
     }
     if (room.status === "closed") return this.#rejectUpgrade(errorBody("ROOM_CLOSED"));
 
-    this.#reconcileParticipants();
-    const previous = store.getParticipant(identity.id);
-    if (previous === null && store.countParticipants() >= room.maxParticipants) {
-      return this.#rejectUpgrade(errorBody("ROOM_FULL"));
+    if (this.#def.reconnectGraceMs > 0) {
+      // Two-phase admission (§3.5): nothing is written until `dk:hello` is decided.
+      if (this.#pendingSockets().length >= MAX_PENDING_CONNECTIONS) {
+        return this.#rejectUpgrade({
+          ...errorBody("RATE_LIMITED", "Too many connections are waiting for dk:hello."),
+          details: { reason: "handshake-pending-limit" },
+        });
+      }
+      const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
+      this.ctx.acceptWebSocket(server, [SOCKET_TAG]);
+      pair.client = client;
+      pair.server = server;
+      const connectionId = crypto.randomUUID();
+      server.serializeAttachment({
+        v: 2,
+        phase: "pending",
+        roomId: room.roomId,
+        participantId: identity.id,
+        connectionId,
+        dataJson: identity.dataJson,
+        helloDeadline: Date.now() + HELLO_TIMEOUT_MS,
+      });
+      this.#handshakeTimers.set(
+        connectionId,
+        setTimeout(() => {
+          this.#handshakeTimers.delete(connectionId);
+          this.#timeoutHandshake(server);
+        }, HELLO_TIMEOUT_MS),
+      );
+      this.#scheduleAlarm();
+      return new Response(null, { status: 101, webSocket: client });
     }
 
+    // Single-phase admission (D4): reconcile → lazy expiry → accept → capacity → join.
+    this.#tryReconcile();
+    this.#expireDue(store);
+    const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
+    this.ctx.acceptWebSocket(server, [SOCKET_TAG]);
+    pair.client = client;
+    pair.server = server;
+    const connectionId = crypto.randomUUID();
+    server.serializeAttachment(activeAttachment(room.roomId, identity.id, connectionId));
+
+    const previous = store.getParticipant(identity.id);
+    if (previous === null && store.countParticipants() >= room.maxParticipants) {
+      return this.#rejectAccepted(client, server, errorBody("ROOM_FULL"));
+    }
+    const joined = this.#join(server, room, previous, {
+      participantId: identity.id,
+      connectionId,
+      dataJson: identity.dataJson,
+      tokenHash: null,
+      resume: null,
+      resumed: false,
+    });
+    if (!joined.ok) return this.#rejectAccepted(client, server, joined.error);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  /**
+   * The join transaction shared by single-phase admission and the handshake decision:
+   * upsert the row, `onJoin`, state, welcome frame (built inside the transaction, §5.2 of
+   * Slice 3.2). On success the socket is made active, the replaced socket closes with 4001,
+   * the welcome is sent and the outbox flushed. Never throws for expected failures.
+   */
+  #join(
+    socket: WebSocket,
+    room: RoomRow,
+    previous: ParticipantRow | null,
+    admission: {
+      readonly participantId: string;
+      readonly connectionId: string;
+      readonly dataJson: string;
+      readonly tokenHash: Uint8Array | null;
+      readonly resume: ResumeInfo | null;
+      readonly resumed: boolean;
+    },
+  ): { ok: true } | { ok: false; error: ErrorBody } {
+    const store = this.#store;
+    if (store === null) return { ok: false, error: errorBody("STORAGE_UNAVAILABLE") };
     const now = Date.now();
     const row: ParticipantRow = {
-      participantId: identity.id,
-      connectionId: crypto.randomUUID(),
+      participantId: admission.participantId,
+      connectionId: admission.connectionId,
       joinedAt: previous?.joinedAt ?? now,
-      dataJson: identity.dataJson,
+      dataJson: admission.dataJson,
+      status: "connected",
+      disconnectedAt: null,
+      expiresAt: null,
+      tokenHash: admission.tokenHash,
     };
     const participant = this.#toParticipant(row);
     const rejoin = previous !== null;
+    const resumed = admission.resumed;
     const onJoin = this.#def.onJoin;
     const sync = this.#def.sync;
     const pending: { metrics: SyncMetrics | null } = { metrics: null };
     const outcome = this.#mutate(
-      { phase: "join", participantId: identity.id },
+      { phase: "join", participantId: row.participantId },
       () => {
         store.upsertParticipant(row);
       },
       (base) => {
-        const ctx: JoinContext<State, Data, Env> = { ...base, participant, rejoin };
+        const ctx: JoinContext<State, Data, Env> = { ...base, participant, rejoin, resumed };
         return { ctx, value: onJoin === undefined ? undefined : onJoin(ctx) };
       },
       (_value, { stateVersion, stateJson }) => {
@@ -468,6 +698,7 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
           connectionId: row.connectionId,
           rejoin,
           stateVersion,
+          ...(admission.resume === null ? {} : { resume: admission.resume, resumed }),
         };
         if (sync === undefined) return encodeStrictJson(eventMessage("dk:welcome", welcome));
         const started = Date.now();
@@ -490,42 +721,217 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
       },
     );
     if (!outcome.ok) {
-      const rejected = this.#rejectUpgrade(outcome.error);
       if (sync !== undefined && pending.metrics !== null) this.#emitMetrics(sync, pending.metrics);
-      return rejected;
+      return { ok: false, error: outcome.error };
     }
 
-    const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
-    this.ctx.acceptWebSocket(server, [SOCKET_TAG]);
-    const attachment: ConnectionAttachmentV1 = {
-      v: 1,
-      roomId: room.roomId,
-      participantId: row.participantId,
-      connectionId: row.connectionId,
-    };
-    server.serializeAttachment(attachment);
-
+    socket.serializeAttachment(activeAttachment(room.roomId, row.participantId, row.connectionId));
     if (previous !== null) {
-      for (const socket of this.#socketsFor(previous.participantId, previous.connectionId)) {
-        this.#safeClose(socket, CLOSE_CODES.SESSION_REPLACED, "SESSION_REPLACED");
+      for (const old of this.#socketsFor(previous.participantId, previous.connectionId)) {
+        this.#safeClose(old, CLOSE_CODES.SESSION_REPLACED, "SESSION_REPLACED");
       }
     }
-    if (outcome.frame !== null) this.#safeSend(server, outcome.frame);
+    if (outcome.frame !== null) this.#safeSend(socket, outcome.frame);
     this.#flush(outcome.outbox, { joiner: row.participantId });
     if (sync !== undefined && pending.metrics !== null) this.#emitMetrics(sync, pending.metrics);
-    return new Response(null, { status: 101, webSocket: client });
+    return { ok: true };
   }
 
   /**
-   * Admission failures are delivered as a WebSocket close (4000 + HTTP status, reason =
-   * error code) because browsers cannot read the status of a failed upgrade (ADR-0015).
+   * Admission failures before any socket was accepted are delivered as a WebSocket close
+   * (4000 + HTTP status, reason = error code) because browsers cannot read the status of a
+   * failed upgrade (ADR-0015). The socket is hibernatable but never a participant (D4).
    */
   #rejectUpgrade(error: ErrorBody): Response {
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
-    server.accept();
-    this.#safeSend(server, this.#encodeErrorFrame(null, error, { phase: "join" }));
-    this.#safeClose(server, closeCodeFor(error.code), error.code);
+    try {
+      this.ctx.acceptWebSocket(server, [REJECTED_SOCKET_TAG]);
+    } catch {
+      server.accept();
+    }
+    return this.#rejectAccepted(client, server, error);
+  }
+
+  /** Error frame, then close with the error's close code, on an already accepted socket. */
+  #rejectAccepted(client: WebSocket | null, server: WebSocket, error: ErrorBody): Response {
+    this.#rejectSocket(server, error, { phase: "join" });
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  #rejectSocket(socket: WebSocket, error: ErrorBody, info: ErrorInfo): void {
+    this.#safeSend(socket, this.#encodeErrorFrame(null, error, info));
+    this.#safeClose(socket, closeCodeFor(error.code), error.code);
+  }
+
+  // ------------------------------------------------------------------ handshake (grace > 0)
+
+  /** Live sockets that have not completed the handshake. Derived, never counted (D30). */
+  #pendingSockets(): { socket: WebSocket; attachment: PendingAttachment }[] {
+    return this.ctx.getWebSockets(SOCKET_TAG).flatMap((socket) => {
+      if (socket.readyState !== WebSocket.OPEN) return [];
+      const attachment = parseAttachment(socket.deserializeAttachment());
+      return attachment?.phase === "pending" ? [{ socket, attachment }] : [];
+    });
+  }
+
+  #clearHandshakeTimer(connectionId: string): void {
+    const timer = this.#handshakeTimers.get(connectionId);
+    if (timer !== undefined) clearTimeout(timer);
+    this.#handshakeTimers.delete(connectionId);
+  }
+
+  /** Timer backstop: closes the socket if it is still pending and not deciding. */
+  #timeoutHandshake(socket: WebSocket): void {
+    try {
+      const attachment = parseAttachment(socket.deserializeAttachment());
+      if (attachment?.phase !== "pending" || socket.readyState !== WebSocket.OPEN) return;
+      if (this.#deciding.has(attachment.connectionId)) return;
+      this.#safeClose(socket, CLOSE_CODES.POLICY_VIOLATION, HANDSHAKE_CLOSE_REASONS.timeout);
+      this.#scheduleAlarm();
+    } catch (error) {
+      this.#report(error, { phase: "handshake" });
+    }
+  }
+
+  /** Closes pending sockets past their deadline (constructor and alarm; D26 (2), (3)). */
+  #closeTimedOutHandshakes(now: number): void {
+    for (const { socket, attachment } of this.#pendingSockets()) {
+      if (this.#deciding.has(attachment.connectionId) || attachment.helloDeadline > now) continue;
+      this.#clearHandshakeTimer(attachment.connectionId);
+      this.#safeClose(socket, CLOSE_CODES.POLICY_VIOLATION, HANDSHAKE_CLOSE_REASONS.timeout);
+    }
+  }
+
+  /**
+   * A frame on a pending socket. Synchronous until the decision is queued, so the deadline
+   * is judged by arrival time (D30). Only a `dk:hello` of at most 1 024 bytes is accepted.
+   */
+  #onPendingFrame(
+    ws: WebSocket,
+    attachment: PendingAttachment,
+    message: string | ArrayBuffer,
+  ): Promise<void> {
+    const connectionId = attachment.connectionId;
+    if (this.#deciding.has(connectionId)) {
+      // Arrived while `dk:hello` is being decided: queued behind it, then handled as an
+      // ordinary frame of the admitted connection, or dropped with the failed socket.
+      return this.#enqueue(connectionId, async () => {
+        const current = parseActive(ws);
+        if (current === null || ws.readyState !== WebSocket.OPEN) return;
+        const request = this.#prepare(ws, current, message);
+        if (request !== null) await this.#runRequest(ws, current, request);
+      });
+    }
+    this.#clearHandshakeTimer(connectionId);
+    const policyClose = (reason: string): Promise<void> => {
+      this.#safeClose(ws, CLOSE_CODES.POLICY_VIOLATION, reason);
+      this.#scheduleAlarm();
+      return Promise.resolve();
+    };
+    if (Date.now() >= attachment.helloDeadline) {
+      return policyClose(HANDSHAKE_CLOSE_REASONS.timeout);
+    }
+    if (typeof message !== "string" || utf8Length(message) > MAX_HELLO_BYTES) {
+      return policyClose(HANDSHAKE_CLOSE_REASONS.required);
+    }
+    const hello = parseHello(message);
+    if (!hello.ok) return policyClose(HANDSHAKE_CLOSE_REASONS.required);
+    this.#deciding.add(connectionId);
+    return this.#enqueue(connectionId, () => this.#runHello(ws, attachment, hello.resumeToken));
+  }
+
+  /** Hashes (async, no storage), then decides synchronously in one transaction (§3.6). */
+  async #runHello(
+    ws: WebSocket,
+    pending: PendingAttachment,
+    presented: string | null,
+  ): Promise<void> {
+    const info: ErrorInfo = { phase: "handshake", participantId: pending.participantId };
+    try {
+      const token = generateResumeToken();
+      const wellFormed = presented !== null && RESUME_TOKEN_PATTERN.test(presented);
+      const [presentedHash, tokenHash] = await Promise.all([
+        wellFormed ? hashResumeToken(presented) : Promise.resolve(null),
+        hashResumeToken(token),
+      ]);
+      // R10: the socket may have closed (or the room been closed) while hashing.
+      const current = parseAttachment(ws.deserializeAttachment());
+      if (
+        ws.readyState !== WebSocket.OPEN ||
+        current?.phase !== "pending" ||
+        current.connectionId !== pending.connectionId
+      ) {
+        return;
+      }
+      this.#decideHello(ws, pending, presented !== null, presentedHash, token, tokenHash);
+    } catch (error) {
+      this.#report(error, info);
+      this.#rejectSocket(ws, errorBody("INTERNAL_ERROR"), info);
+    } finally {
+      this.#deciding.delete(pending.connectionId);
+      this.#scheduleAlarm();
+    }
+  }
+
+  #decideHello(
+    ws: WebSocket,
+    pending: PendingAttachment,
+    tokenPresented: boolean,
+    presentedHash: Uint8Array | null,
+    token: string,
+    tokenHash: Uint8Array,
+  ): void {
+    const info: ErrorInfo = { phase: "handshake", participantId: pending.participantId };
+    const store = this.#store;
+    if (store === null) {
+      this.#rejectSocket(ws, errorBody("STORAGE_UNAVAILABLE"), info);
+      return;
+    }
+    const room = store.getRoom();
+    if (room === null) {
+      this.#rejectSocket(ws, errorBody("ROOM_NOT_FOUND"), info);
+      return;
+    }
+    if (room.status === "closed") {
+      this.#rejectSocket(ws, errorBody("ROOM_CLOSED"), info);
+      return;
+    }
+    if (room.roomId !== pending.roomId) {
+      this.#rejectSocket(ws, errorBody("INVALID_REQUEST", "Room routing mismatch."), info);
+      return;
+    }
+    this.#tryReconcile();
+    // D23: due rows expire before the token check, so an expired session cannot resume.
+    this.#expireDue(store);
+    const now = Date.now();
+    const previous = store.getParticipant(pending.participantId);
+    if (tokenPresented) {
+      const valid =
+        presentedHash !== null &&
+        previous !== null &&
+        previous.tokenHash !== null &&
+        sameTokenHash(previous.tokenHash, presentedHash) &&
+        (previous.status === "connected" ||
+          (previous.expiresAt !== null && previous.expiresAt > now));
+      if (!valid) {
+        // One frame and code for every cause: no oracle (§3.5).
+        this.#rejectSocket(ws, errorBody("RESUME_REJECTED"), info);
+        return;
+      }
+    }
+    if (previous === null && store.countParticipants() >= room.maxParticipants) {
+      this.#rejectSocket(ws, errorBody("ROOM_FULL"), info);
+      return;
+    }
+    const joined = this.#join(ws, room, previous, {
+      participantId: pending.participantId,
+      connectionId: pending.connectionId,
+      dataJson: pending.dataJson,
+      tokenHash,
+      resume: { token, graceMs: this.#def.reconnectGraceMs },
+      resumed: tokenPresented,
+    });
+    if (!joined.ok) this.#rejectSocket(ws, joined.error, info);
   }
 
   // ------------------------------------------------------------------ messages
@@ -541,22 +947,48 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
       this.#safeClose(ws, CLOSE_CODES.INTERNAL, "missing connection metadata");
       return;
     }
+    if (attachment.phase === "pending") {
+      await this.#onPendingFrame(ws, attachment, message);
+      return;
+    }
+    const request = this.#prepare(ws, attachment, message);
+    if (request === null) return;
+    // Duplicate detection happens inside the queue link (#processRequest), never on arrival:
+    // claiming on arrival would let a queued claim holder wait behind a waiting head.
+    await this.#enqueue(attachment.connectionId, () => this.#runRequest(ws, attachment, request));
+  }
+
+  /**
+   * Synchronous checks of one frame of an admitted connection. Answers and returns `null`
+   * for frames that never enter the queue (malformed, oversized, rate-limited `dk:sync`).
+   */
+  #prepare(
+    ws: WebSocket,
+    attachment: ActiveAttachment,
+    message: string | ArrayBuffer,
+  ): ClientRequest | null {
     if (typeof message !== "string") {
       this.#sendError(ws, null, errorBody("INVALID_MESSAGE", "Binary frames are not supported."));
-      return;
+      return null;
     }
     if (utf8Length(message) > this.#def.maxMessageBytes) {
       this.#safeClose(ws, CLOSE_CODES.MESSAGE_TOO_LARGE, "message too large");
-      return;
+      return null;
     }
     const parsed = parseClientRequest(message);
     if (!parsed.ok) {
+      let details = parsed.details;
+      if (details?.reason === "handshake-unexpected") {
+        details = {
+          reason: this.#def.reconnectGraceMs > 0 ? "handshake-complete" : "handshake-not-enabled",
+        };
+      }
       this.#sendError(ws, parsed.requestId, {
         code: parsed.code,
         message: parsed.message,
-        ...(parsed.details === undefined ? {} : { details: parsed.details }),
+        ...(details === undefined ? {} : { details }),
       });
-      return;
+      return null;
     }
 
     const request = parsed.request;
@@ -569,19 +1001,20 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
           ...errorBody("RATE_LIMITED", "Too many dk:sync requests; retry later."),
           details: { reason: "sync-rate-limited", retryAfterMs: taken.retryAfterMs },
         });
-        return;
+        return null;
       }
     }
-    // Duplicate detection happens inside the queue link (#processRequest), never on arrival:
-    // claiming on arrival would let a queued claim holder wait behind a waiting head.
-    const connectionId = attachment.connectionId;
+    return request;
+  }
+
+  /**
+   * Appends a task to the connection's FIFO (ADR-0014). Each link waits for its predecessor
+   * to *settle*, never for it to succeed, so one failed request cannot cancel the requests
+   * queued behind it (B1b). Tasks never reject; the catch is defence in depth.
+   */
+  async #enqueue(connectionId: string, task: () => Promise<void>): Promise<void> {
     const previous = this.#chains.get(connectionId) ?? Promise.resolve();
-    // Each link waits for its predecessor to *settle*, never for it to succeed, so one
-    // failed request cannot cancel the requests queued behind it (B1b). The guarded runner
-    // itself never rejects; the catch is defence in depth.
-    const current = previous
-      .catch(() => undefined)
-      .then(() => this.#runRequest(ws, attachment, request));
+    const current = previous.catch(() => undefined).then(task);
     this.#chains.set(connectionId, current);
     try {
       await current;
@@ -597,7 +1030,7 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
    */
   async #runRequest(
     ws: WebSocket,
-    attachment: ConnectionAttachmentV1,
+    attachment: ActiveAttachment,
     request: ClientRequest,
   ): Promise<void> {
     const info: { -readonly [K in keyof ErrorInfo]: ErrorInfo[K] } = {
@@ -613,7 +1046,9 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
       this.#safeSend(ws, frame);
     };
     try {
-      await this.#processRequest(attachment, request, info, respond);
+      if (request.type === LEAVE_MESSAGE_TYPE)
+        this.#answerLeave(ws, attachment, request, info, respond);
+      else await this.#processRequest(attachment, request, info, respond);
     } catch (error) {
       this.#report(error, { ...info });
       if (!progress.answered) {
@@ -623,7 +1058,7 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
   }
 
   async #processRequest(
-    attachment: ConnectionAttachmentV1,
+    attachment: ActiveAttachment,
     request: ClientRequest,
     info: { -readonly [K in keyof ErrorInfo]: ErrorInfo[K] },
     respond: (frame: string) => void,
@@ -673,14 +1108,25 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
         return;
       }
       const holder = this.#inFlight.get(key);
-      if (holder === undefined) {
+      // D11: a claim held by a connection that is no longer the participant's current,
+      // connected one is taken over instead of waited for; the ledger decides below (a
+      // holder that committed before being replaced is replayed, never re-executed).
+      const holderCurrent =
+        recheck.row.connectionId === holder?.connectionId && recheck.row.status === "connected";
+      if (holder === undefined || !holderCurrent) {
         let resolve: () => void = () => undefined;
         const settled = new Promise<void>((done) => {
           resolve = done;
         });
-        this.#inFlight.set(key, { fingerprint, settled });
+        const token = Symbol("claim");
+        this.#inFlight.set(key, {
+          fingerprint,
+          settled,
+          connectionId: attachment.connectionId,
+          token,
+        });
         release = () => {
-          this.#inFlight.delete(key);
+          if (this.#inFlight.get(key)?.token === token) this.#inFlight.delete(key);
           resolve();
         };
         continue;
@@ -689,8 +1135,8 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
         reply(errorBody("IDEMPOTENCY_CONFLICT"));
         return;
       }
-      // The same request is in progress on another connection: wait for it to settle, then
-      // re-run every check (this connection may have been replaced meanwhile).
+      // The same request is in progress on the current connection: wait for it to settle,
+      // then re-run every check (this connection may have been replaced meanwhile).
       await holder.settled;
     }
 
@@ -719,7 +1165,7 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
   /** Payload → validate → critical section (state, ledger, response frame) → send. */
   async #execute(
     store: RoomStore,
-    attachment: ConnectionAttachmentV1,
+    attachment: ActiveAttachment,
     request: ClientRequest,
     definition: InternalMessageHandler<State, Data, Env>,
     fingerprint: Uint8Array | null,
@@ -854,7 +1300,7 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
   #answerSync(
     store: RoomStore,
     sync: ResolvedSyncOptions,
-    attachment: ConnectionAttachmentV1,
+    attachment: ActiveAttachment,
     request: ClientRequest,
     info: { -readonly [K in keyof ErrorInfo]: ErrorInfo[K] },
     respond: (frame: string) => void,
@@ -902,7 +1348,7 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
   /** Room open and the sender still the participant's current connection (Q8). */
   #checkActive(
     store: RoomStore,
-    attachment: ConnectionAttachmentV1,
+    attachment: ActiveAttachment,
   ):
     | { ok: true; room: RoomRow; row: ParticipantRow; sender: Participant<Data> }
     | { ok: false; error: ErrorBody } {
@@ -910,7 +1356,7 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
     if (room === null) return { ok: false, error: errorBody("ROOM_NOT_FOUND") };
     if (room.status === "closed") return { ok: false, error: errorBody("ROOM_CLOSED") };
     const row = store.getParticipant(attachment.participantId);
-    if (row?.connectionId !== attachment.connectionId) {
+    if (row?.connectionId !== attachment.connectionId || row.status !== "connected") {
       return {
         ok: false,
         error: errorBody("FORBIDDEN", "This connection is no longer an active participant."),
@@ -959,6 +1405,62 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
     return { kind: "none" };
   }
 
+  // ------------------------------------------------------------------ dk:leave
+
+  /**
+   * `dk:leave` (§7.6): not ledgered. One transaction: `#checkActive` → delete the row (revokes
+   * the token) → `onLeave("left")`. Then response `null` → `dk:state` → events → close 1000.
+   * A storage failure answers `INTERNAL_ERROR` (via `#runRequest`) and keeps the socket open.
+   */
+  #answerLeave(
+    ws: WebSocket,
+    attachment: ActiveAttachment,
+    request: ClientRequest,
+    info: { -readonly [K in keyof ErrorInfo]: ErrorInfo[K] },
+    respond: (frame: string) => void,
+  ): void {
+    info.phase = "leave";
+    const reply = (error: ErrorBody): void => {
+      respond(this.#encodeErrorFrame(request.id, error, info));
+    };
+    const store = this.#store;
+    if (store === null) {
+      reply(errorBody("STORAGE_UNAVAILABLE"));
+      return;
+    }
+    if (request.payload !== undefined && request.payload !== null) {
+      reply(errorBody("INVALID_MESSAGE", "dk:leave takes no payload (absent or null)."));
+      return;
+    }
+    const active = this.#checkActive(store, attachment);
+    if (!active.ok) {
+      reply(active.error);
+      return;
+    }
+    const ended = this.#endMembership(
+      active.row,
+      "left",
+      () => {
+        const recheck = this.#checkActive(store, attachment);
+        if (!recheck.ok) return recheck.error;
+        return store.deleteParticipant(attachment.participantId, attachment.connectionId)
+          ? true
+          : errorBody("FORBIDDEN", "This connection is no longer an active participant.");
+      },
+      (stateVersion) => successFrame(request.id, "null", stateVersion, false),
+    );
+    if (!ended.ok) {
+      reply(ended.error);
+      return;
+    }
+    respond(
+      ended.frame ?? successFrame(request.id, "null", store.getRoom()?.stateVersion ?? 0, false),
+    );
+    if (ended.outbox !== null) this.#flush(ended.outbox);
+    this.#safeClose(ws, CLOSE_CODES.NORMAL, "");
+    this.#scheduleAlarm();
+  }
+
   // ------------------------------------------------------------------ disconnects
 
   override webSocketClose(ws: WebSocket, code: number, reason: string): void {
@@ -972,58 +1474,318 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
       code !== 1015;
     if (reciprocable) this.#safeClose(ws, code, reason);
     else this.#safeClose(ws);
-    this.#handleDisconnect(ws);
+    this.#guardedDisconnect(ws, "closed");
   }
 
   override webSocketError(ws: WebSocket): void {
-    this.#handleDisconnect(ws);
+    this.#guardedDisconnect(ws, "error");
   }
 
-  #handleDisconnect(ws: WebSocket): void {
+  /** D2: a lifecycle failure is reported and repaired later, never thrown to the runtime. */
+  #guardedDisconnect(ws: WebSocket, cause: "closed" | "error"): void {
+    try {
+      this.#handleDisconnect(ws, cause);
+    } catch (error) {
+      let participantId: string | undefined;
+      try {
+        participantId = parseAttachment(ws.deserializeAttachment())?.participantId;
+      } catch {
+        participantId = undefined;
+      }
+      this.#report(error, {
+        phase: "disconnect",
+        ...(participantId === undefined ? {} : { participantId }),
+      });
+      this.#requestRepair();
+    }
+  }
+
+  #handleDisconnect(ws: WebSocket, cause: "closed" | "error"): void {
     const store = this.#store;
     if (store === null) return;
     const attachment = parseAttachment(ws.deserializeAttachment());
     if (attachment === null) return;
+    if (attachment.phase === "pending") {
+      // A pending socket has no row: no storage access, no hook (§3.5).
+      this.#clearHandshakeTimer(attachment.connectionId);
+      this.#scheduleAlarm();
+      return;
+    }
     const row = store.getParticipant(attachment.participantId);
-    if (row?.connectionId !== attachment.connectionId) return;
-    this.#leave(store, row, "disconnected");
+    if (row?.connectionId !== attachment.connectionId || row.status !== "connected") return;
+    this.#loseConnection(store, row, cause);
   }
 
-  /** Removes participants whose connection no longer exists (abrupt drops skip webSocketClose). */
-  #reconcileParticipants(): void {
-    const store = this.#store;
-    if (store === null) return;
-    const room = store.getRoom();
-    if (room?.status !== "open") return;
-    const live = new Set<string>();
-    for (const socket of this.ctx.getWebSockets(SOCKET_TAG)) {
-      const attachment = parseAttachment(socket.deserializeAttachment());
-      if (attachment !== null) live.add(attachment.connectionId);
+  /** The current connection of a connected participant is gone (D22 fence inside). */
+  #loseConnection(
+    store: RoomStore,
+    row: ParticipantRow,
+    cause: "closed" | "error" | "stale",
+  ): void {
+    const grace = this.#def.reconnectGraceMs;
+    if (grace === 0) {
+      this.#flushLifecycle(
+        this.#endMembership(row, cause === "stale" ? "stale" : "disconnected", () =>
+          store.deleteParticipant(row.participantId, row.connectionId) ? true : FENCED,
+        ),
+      );
+      return;
     }
-    for (const row of store.listParticipants()) {
-      if (!live.has(row.connectionId)) this.#leave(store, row, "stale");
-    }
+    const now = Date.now();
+    const expiresAt = now + grace;
+    const participant = this.#toParticipant(row);
+    const onDisconnect = this.#def.onDisconnect;
+    const result = this.#lifecycle(
+      { phase: "disconnect", participantId: row.participantId },
+      () =>
+        store.markDisconnected(row.participantId, row.connectionId, now, expiresAt) ? true : FENCED,
+      (base) => {
+        const ctx: DisconnectContext<State, Data, Env> = { ...base, participant, cause, expiresAt };
+        return { ctx, value: onDisconnect === undefined ? undefined : onDisconnect(ctx) };
+      },
+    );
+    this.#flushLifecycle(result);
+    this.#scheduleAlarm();
   }
 
-  #leave(store: RoomStore, row: ParticipantRow, reason: "disconnected" | "stale"): void {
+  #flushLifecycle(result: LifecycleResult): void {
+    if (result.ok && result.outbox !== null) this.#flush(result.outbox);
+  }
+
+  /** Ends a membership with `onLeave(reason)`; the participant is removed even if it throws. */
+  #endMembership(
+    row: ParticipantRow,
+    reason: LeaveContext<State, Data, Env>["reason"],
+    fence: () => true | ErrorBody,
+    finish?: (stateVersion: number) => string,
+  ): LifecycleResult {
     const participant = this.#toParticipant(row);
     const onLeave = this.#def.onLeave;
-    const outcome = this.#mutate(
+    return this.#lifecycle(
       { phase: "leave", participantId: row.participantId },
-      () => {
-        store.deleteParticipant(row.participantId, row.connectionId);
-      },
+      fence,
       (base) => {
         const ctx: LeaveContext<State, Data, Env> = { ...base, participant, reason };
         return { ctx, value: onLeave === undefined ? undefined : onLeave(ctx) };
       },
+      finish,
     );
-    if (outcome.ok) {
-      this.#flush(outcome.outbox);
-    } else {
-      // The participant must still leave even if the application hook failed.
-      store.transaction(() => store.deleteParticipant(row.participantId, row.connectionId));
+  }
+
+  /**
+   * A lifecycle transition (disconnect, leave, expiry) with the D10 hook-failure rule:
+   * `fence` re-checks the precondition and performs the write inside the transaction; if the
+   * hook (or anything after the fence) fails, the transition is retried **without** the hook
+   * so the participant still changes state. A fence miss is a no-op. Throws only when the
+   * fallback write itself fails (storage), for the caller's guard.
+   */
+  #lifecycle(
+    info: ErrorInfo,
+    fence: () => true | ErrorBody,
+    run: (base: MutationContext<State, Data, Env>) => {
+      ctx: MutationContext<State, Data, Env>;
+      value: unknown;
+    },
+    finish?: (stateVersion: number) => string,
+  ): LifecycleResult {
+    const store = this.#store;
+    if (store === null) return { ok: false, error: errorBody("STORAGE_UNAVAILABLE") };
+    const fenceMiss: { error: ErrorBody | null } = { error: null };
+    const outcome = this.#mutate(
+      info,
+      () => {
+        const passed = fence();
+        if (passed !== true) {
+          fenceMiss.error = passed;
+          throw new AbortTransition(passed);
+        }
+      },
+      run,
+      finish === undefined ? undefined : (_value, { stateVersion }) => finish(stateVersion),
+    );
+    if (outcome.ok) return { ok: true, outbox: outcome.outbox, frame: outcome.frame };
+    if (fenceMiss.error !== null) return { ok: false, error: fenceMiss.error };
+    // The hook failed (already reported by #mutate): apply the transition without it.
+    const fallback = store.transaction(() => fence());
+    if (fallback !== true) return { ok: false, error: fallback };
+    return { ok: true, outbox: null, frame: null };
+  }
+
+  /** Guarded reconciliation (D2, D3): returns `false` (and schedules a repair) on failure. */
+  #tryReconcile(): boolean {
+    try {
+      return this.#reconcileParticipants();
+    } catch (error) {
+      this.#report(error, { phase: "disconnect" });
+      this.#requestRepair();
+      return false;
     }
+  }
+
+  /**
+   * Derives lost connections from SQLite + live sockets (D3): a `connected` row whose
+   * connection has no live admitted socket lost it without a close event (abrupt drops skip
+   * webSocketClose). Grace 0: `onLeave("stale")`; grace > 0: `onDisconnect({cause: "stale"})`.
+   * Each row is its own transaction; a failing row is reported and the others continue.
+   */
+  #reconcileParticipants(): boolean {
+    const store = this.#store;
+    if (store === null) return true;
+    const room = store.getRoom();
+    if (room?.status !== "open") return true;
+    const live = new Set<string>();
+    for (const socket of this.ctx.getWebSockets(SOCKET_TAG)) {
+      const attachment = parseActive(socket);
+      if (attachment !== null) live.add(attachment.connectionId);
+    }
+    let healthy = true;
+    for (const row of store.listParticipants()) {
+      if (row.status !== "connected" || live.has(row.connectionId)) continue;
+      try {
+        this.#loseConnection(store, row, "stale");
+      } catch (error) {
+        healthy = false;
+        this.#report(error, { phase: "disconnect", participantId: row.participantId });
+        this.#requestRepair();
+      }
+    }
+    return healthy;
+  }
+
+  /**
+   * Lazy expiry (D23): every disconnected row whose grace period ended (`expires_at <= now`)
+   * is removed with `onLeave("expired")`, one transaction per row. Returns `false` if any
+   * row could not be removed (reported).
+   */
+  #expireDue(store: RoomStore): boolean {
+    let healthy = true;
+    const now = Date.now();
+    for (const row of store.listExpired(now)) {
+      if (
+        !this.#alarmHandlerRan &&
+        !this.#alarmOverdueReported &&
+        row.expiresAt !== null &&
+        now - row.expiresAt > ALARM_OVERDUE_REPORT_MS
+      ) {
+        this.#alarmOverdueReported = true;
+        this.#report(
+          new Error(
+            "A grace period ended over a minute ago and the DurableKit alarm handler has not " +
+              "run in this instance; expiring lazily. Check that alarm() is not overridden.",
+          ),
+          { phase: "alarm" },
+        );
+      }
+      try {
+        this.#flushLifecycle(
+          this.#endMembership(row, "expired", () =>
+            store.expireParticipant(row.participantId, now) ? true : FENCED,
+          ),
+        );
+      } catch (error) {
+        healthy = false;
+        this.#report(error, { phase: "leave", participantId: row.participantId });
+      }
+    }
+    return healthy;
+  }
+
+  // ------------------------------------------------------------------ alarm (D20, D21, D28)
+
+  #requestRepair(): void {
+    const at = Date.now() + REPAIR_DELAY_MS;
+    this.#repairAt = this.#repairAt === null ? at : Math.min(this.#repairAt, at);
+    this.#scheduleAlarm();
+  }
+
+  /** The single slot's wanted time, recomputed from SQLite, live sockets and memory hints. */
+  #wantedAlarm(): number | null {
+    const store = this.#store;
+    if (store === null) return null;
+    let wanted = store.nextExpiry();
+    const consider = (at: number | null): void => {
+      if (at !== null && (wanted === null || at < wanted)) wanted = at;
+    };
+    for (const { attachment } of this.#pendingSockets()) {
+      if (!this.#deciding.has(attachment.connectionId)) consider(attachment.helloDeadline);
+    }
+    consider(this.#repairAt);
+    if (wanted !== null && this.#alarmFloor !== null) wanted = Math.max(wanted, this.#alarmFloor);
+    return wanted;
+  }
+
+  /**
+   * Appends a recompute step to `#alarmChain`. Steps never overlap; each reads the wanted
+   * time when it runs, so the last one reflects the latest state. Never throws.
+   */
+  #scheduleAlarm(): void {
+    if (this.#store === null) return;
+    const step = this.#alarmChain.then(() => this.#recomputeAlarm());
+    this.#alarmChain = step.catch(() => undefined);
+    try {
+      this.ctx.waitUntil(this.#alarmChain);
+    } catch {
+      // Not available in every context; the chain still runs.
+    }
+  }
+
+  async #recomputeAlarm(): Promise<void> {
+    try {
+      const wanted = this.#wantedAlarm();
+      const storage = this.ctx.storage;
+      if (wanted !== this.#alarmWritten) {
+        if (wanted === null) await storage.deleteAlarm();
+        else await storage.setAlarm(Math.max(wanted, Date.now()));
+        this.#alarmWritten = wanted;
+      }
+      this.#alarmRetries = 0;
+      if (this.#alarmRetryTimer !== null) clearTimeout(this.#alarmRetryTimer);
+      this.#alarmRetryTimer = null;
+    } catch (error) {
+      this.#alarmWritten = undefined;
+      this.#report(error, { phase: "alarm" });
+      const delay = ALARM_RETRY_DELAYS_MS[this.#alarmRetries];
+      if (delay !== undefined && this.#alarmRetryTimer === null) {
+        this.#alarmRetries += 1;
+        this.#alarmRetryTimer = setTimeout(() => {
+          this.#alarmRetryTimer = null;
+          this.#scheduleAlarm();
+        }, delay);
+      }
+    }
+  }
+
+  /**
+   * The SDK alarm handler (D7): reconcile → close timed-out handshakes → expire due rows →
+   * recompute. Acts only on due rows and sockets (idempotent predicates), so early, late and
+   * duplicate firings are harmless. Never throws.
+   */
+  async #runAlarm(): Promise<void> {
+    this.#alarmHandlerRan = true;
+    // The runtime consumed the slot; the next recompute must write it again.
+    this.#alarmWritten = undefined;
+    try {
+      const store = this.#store;
+      if (store !== null) {
+        const reconciled = this.#tryReconcile();
+        this.#closeTimedOutHandshakes(Date.now());
+        const expired = this.#expireDue(store);
+        if (reconciled) this.#repairAt = null;
+        if (reconciled && expired) {
+          this.#alarmFailures = 0;
+          this.#alarmFloor = null;
+        } else {
+          this.#alarmFailures += 1;
+          this.#alarmFloor =
+            Date.now() +
+            Math.min(REPAIR_DELAY_MS * 2 ** (this.#alarmFailures - 1), MAX_ALARM_BACKOFF_MS);
+        }
+      }
+    } catch (error) {
+      this.#report(error, { phase: "alarm" });
+    }
+    this.#scheduleAlarm();
+    await this.#alarmChain;
   }
 
   // ------------------------------------------------------------------ transitions
@@ -1102,8 +1864,12 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
         // unencodable or oversized result rolls the whole transition back (B1).
         if (finish !== undefined) frame = finish(value, { now, stateVersion, stateJson: nextJson });
         if (outbox.messages.length > 0 || outbox.sync !== null) {
+          // Recipients are connected participants only (D14); pending sockets get nothing.
           outbox.recipients = new Map(
-            store.listParticipants().map((row) => [row.participantId, row]),
+            store
+              .listParticipants()
+              .filter((row) => row.status === "connected")
+              .map((row) => [row.participantId, row]),
           );
         }
         if (outbox.close !== null) store.closeRoom(now, outbox.close.reason);
@@ -1134,7 +1900,7 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
         fanOut = this.#buildSnapshots(sync, snapshot, rows, options.sender);
       }
       const sockets = this.ctx.getWebSockets(SOCKET_TAG).flatMap((socket) => {
-        const attachment = parseAttachment(socket.deserializeAttachment());
+        const attachment = parseActive(socket);
         return attachment !== null &&
           current.get(attachment.participantId)?.connectionId === attachment.connectionId
           ? [{ socket, participantId: attachment.participantId }]
@@ -1152,7 +1918,10 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
       // After every frame is sent, so metrics can never delay or reorder delivery.
       if (sync !== undefined && fanOut !== null) this.#emitMetrics(sync, fanOut.metrics);
     }
-    if (outbox.close !== null) this.#closeAllSockets();
+    if (outbox.close !== null) {
+      this.#closeAllSockets();
+      this.#scheduleAlarm();
+    }
   }
 
   // ------------------------------------------------------------------ state sync
@@ -1284,6 +2053,8 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
   // ------------------------------------------------------------------ helpers
 
   #closeAllSockets(): void {
+    for (const timer of this.#handshakeTimers.values()) clearTimeout(timer);
+    this.#handshakeTimers.clear();
     for (const socket of this.ctx.getWebSockets(SOCKET_TAG)) {
       this.#safeClose(socket, closeCodeFor("ROOM_CLOSED"), "ROOM_CLOSED");
     }
@@ -1291,7 +2062,7 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
 
   *#socketsFor(participantId: string, connectionId: string): Generator<WebSocket> {
     for (const socket of this.ctx.getWebSockets(SOCKET_TAG)) {
-      const attachment = parseAttachment(socket.deserializeAttachment());
+      const attachment = parseActive(socket);
       if (attachment?.participantId === participantId && attachment.connectionId === connectionId) {
         yield socket;
       }
@@ -1309,6 +2080,8 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
       metadata:
         room.metadataJson === null ? null : (JSON.parse(room.metadataJson) as FlatJsonObject),
       participantCount: this.#store?.countParticipants() ?? 0,
+      connectedCount: this.#store?.countConnected() ?? 0,
+      pendingCount: this.#def.reconnectGraceMs > 0 ? this.#pendingSockets().length : 0,
       stateVersion: room.stateVersion,
     };
   }
@@ -1319,6 +2092,8 @@ export class RoomDurableObject<State, Data, Env> extends DurableObject<Env> {
       connectionId: row.connectionId,
       joinedAt: row.joinedAt,
       data: JSON.parse(row.dataJson) as Data,
+      connected: row.status === "connected",
+      disconnectedAt: row.disconnectedAt,
     };
   }
 

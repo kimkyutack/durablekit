@@ -95,6 +95,110 @@ export interface WelcomePayload<View = unknown> {
   readonly stateVersion: number;
   /** The joiner's view of that version. Present only when the room configures `sync`. */
   readonly state?: View;
+  /**
+   * The next resume token. Present only in rooms with a reconnect grace period. Store it
+   * immediately (overwriting the previous one): the previous token is already invalid.
+   */
+  readonly resume?: ResumeInfo;
+  /** `true` only when this admission verified a resume token. Grace-enabled rooms only. */
+  readonly resumed?: boolean;
+}
+
+// ------------------------------------------------------------------ handshake (Slice 3.3)
+
+/**
+ * First frame a client must send in a room with a reconnect grace period
+ * (docs/PROTOCOL.md › Handshake). Not a request: it has no `id` and gets no response;
+ * success is `dk:welcome`, failure an error frame followed by a close.
+ */
+export const HELLO_MESSAGE_TYPE = "dk:hello";
+/** Ends the participant's membership (`onLeave` reason `"left"`), then the socket closes 1000. */
+export const LEAVE_MESSAGE_TYPE = "dk:leave";
+/** Resume tokens: 32 random bytes, base64url without padding. */
+export const RESUME_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+/** Largest accepted `dk:hello` frame (UTF-8 bytes). */
+export const MAX_HELLO_BYTES = 1024;
+/** Time from the upgrade until `dk:hello` must have arrived. */
+export const HELLO_TIMEOUT_MS = 10_000;
+/** Close reasons (with close code 1008) for handshake violations. Not error codes. */
+export const HANDSHAKE_CLOSE_REASONS = {
+  /** The first frame was not a valid `dk:hello`. */
+  required: "HANDSHAKE_REQUIRED",
+  /** No `dk:hello` arrived within `HELLO_TIMEOUT_MS`. */
+  timeout: "HANDSHAKE_TIMEOUT",
+} as const;
+
+/** Payload of `dk:hello`. Omit `resumeToken` for a first connection or after losing it. */
+export interface HelloPayload {
+  readonly resumeToken?: string;
+}
+
+/** `dk:welcome.resume`: the token to present in the next `dk:hello`. */
+export interface ResumeInfo {
+  readonly token: string;
+  /** The room's reconnect grace period in milliseconds. */
+  readonly graceMs: number;
+}
+
+/**
+ * Builds the `dk:hello` frame. Send it as the first frame after the socket opens.
+ *
+ * @throws TypeError if `resumeToken` is given but does not match `RESUME_TOKEN_PATTERN`.
+ */
+export function encodeHello(resumeToken?: string | null): string {
+  if (resumeToken === undefined || resumeToken === null) {
+    return JSON.stringify({ v: PROTOCOL_VERSION, type: HELLO_MESSAGE_TYPE, payload: {} });
+  }
+  if (typeof resumeToken !== "string" || !RESUME_TOKEN_PATTERN.test(resumeToken)) {
+    throw new TypeError("resumeToken must be a token received in dk:welcome.resume.");
+  }
+  const payload: HelloPayload = { resumeToken };
+  return JSON.stringify({ v: PROTOCOL_VERSION, type: HELLO_MESSAGE_TYPE, payload });
+}
+
+/** Builds a `dk:leave` request frame. */
+export function encodeLeave(requestId: string): string {
+  if (typeof requestId !== "string" || !REQUEST_ID_PATTERN.test(requestId)) {
+    throw new TypeError("requestId must be 1-128 printable ASCII characters.");
+  }
+  return JSON.stringify({ v: PROTOCOL_VERSION, type: LEAVE_MESSAGE_TYPE, id: requestId });
+}
+
+/** Returns `welcome.resume` when it is present and well-formed, otherwise `null`. */
+export function readResumeInfo(welcome: WelcomePayload): ResumeInfo | null {
+  const resume: unknown = (welcome as { resume?: unknown } | null)?.resume;
+  if (typeof resume !== "object" || resume === null) return null;
+  const { token, graceMs } = resume as Record<string, unknown>;
+  if (typeof token !== "string" || !RESUME_TOKEN_PATTERN.test(token)) return null;
+  if (typeof graceMs !== "number" || !Number.isInteger(graceMs) || graceMs < 0) return null;
+  return { token, graceMs };
+}
+
+/** Result of reading a pending connection's first frame. Internal. */
+export type HelloParseResult =
+  { readonly ok: true; readonly resumeToken: string | null } | { readonly ok: false };
+
+/**
+ * Parses the first frame of a pending connection. A present but malformed `resumeToken`
+ * string is returned as-is (the room rejects it like any wrong token). Never throws.
+ */
+export function parseHello(text: string): HelloParseResult {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return { ok: false };
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return { ok: false };
+  const frame = value as Record<string, unknown>;
+  if (frame.v !== PROTOCOL_VERSION || frame.type !== HELLO_MESSAGE_TYPE) return { ok: false };
+  const payload = frame.payload;
+  if (payload === undefined || payload === null) return { ok: true, resumeToken: null };
+  if (typeof payload !== "object" || Array.isArray(payload)) return { ok: false };
+  const token = (payload as Record<string, unknown>).resumeToken;
+  if (token === undefined || token === null) return { ok: true, resumeToken: null };
+  if (typeof token !== "string") return { ok: false };
+  return { ok: true, resumeToken: token };
 }
 
 /**
@@ -139,8 +243,18 @@ export type EnvelopeParseResult =
       readonly details?: FlatJsonObject;
     };
 
-function invalid(requestId: string | null, message: string): EnvelopeParseResult {
-  return { ok: false, requestId, code: "INVALID_MESSAGE", message };
+function invalid(
+  requestId: string | null,
+  message: string,
+  details?: FlatJsonObject,
+): EnvelopeParseResult {
+  return {
+    ok: false,
+    requestId,
+    code: "INVALID_MESSAGE",
+    message,
+    ...(details === undefined ? {} : { details }),
+  };
 }
 
 /** Parses and validates one text frame. Never throws. */
@@ -173,6 +287,13 @@ export function parseClientRequest(text: string): EnvelopeParseResult {
   }
   if (typeof frame.type !== "string" || !MESSAGE_TYPE_PATTERN.test(frame.type)) {
     return invalid(requestId, "Field `type` must match " + MESSAGE_TYPE_PATTERN.source + ".");
+  }
+  if (frame.type === HELLO_MESSAGE_TYPE) {
+    // Never a request. The room replaces the reason with `handshake-complete` or
+    // `handshake-not-enabled`; a pending connection never reaches this parser.
+    return invalid(requestId, "dk:hello is only valid as the first frame of a connection.", {
+      reason: "handshake-unexpected",
+    });
   }
   if (requestId === null) {
     return invalid(null, "Field `id` must be 1-128 printable ASCII characters.");

@@ -3,7 +3,7 @@ import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 
 import { createRoom, getRoomInfo } from "../../src/index.js";
-import { expectError, expectOk, join, readState } from "./client.js";
+import { expectError, expectOk, join, readState, sessionRows } from "./client.js";
 
 // Slice 3.1 — non-destructive ledger migration v1 → v2 (docs/SLICE_3_1_DESIGN.md §1–2, D10).
 // A real v1 database is produced by recreating the exact v1 `_dk_requests` DDL with rows and
@@ -30,6 +30,14 @@ async function v1Room(
   await runInDurableObject(ns.getByName(id), (_instance, state) => {
     const sql = state.storage.sql;
     state.storage.transactionSync(() => {
+      // Schema v1 also had the v1 participants table (no session columns, Slice 3.3).
+      sql.exec(`DROP TABLE _dk_participants`);
+      sql.exec(`CREATE TABLE _dk_participants (
+         participant_id TEXT PRIMARY KEY,
+         connection_id TEXT NOT NULL,
+         joined_at INTEGER NOT NULL,
+         data TEXT NOT NULL
+       ) STRICT`);
       sql.exec(`DROP TABLE _dk_requests`);
       // Exact schema v1 DDL (src/durable-object/room-store.ts, migration step 1).
       sql.exec(`CREATE TABLE _dk_requests (
@@ -91,7 +99,7 @@ describe("ledger migration v1 → v2 (M1–M4)", () => {
     expect((await getRoomInfo(env.GAME_ROOM, id)).ok).toBe(true); // triggers startup migration
 
     const after = await inspect(id);
-    expect(after.version).toBe(2);
+    expect(after.version).toBe(3);
     expect(after.columns).toEqual([
       "participant_id",
       "request_id",
@@ -168,7 +176,7 @@ describe("ledger migration v1 → v2 (M1–M4)", () => {
     await evictDurableObject(roomStub);
     expect((await getRoomInfo(env.GAME_ROOM, id)).ok).toBe(true);
     const fixed = await inspect(id);
-    expect(fixed.version).toBe(2);
+    expect(fixed.version).toBe(3);
     expect(fixed.rows).toEqual([{ participant_id: "alice", request_id: "old-1", legacy: 1 }]);
   });
 
@@ -184,6 +192,166 @@ describe("ledger migration v1 → v2 (M1–M4)", () => {
     const schemaRows = await runInDurableObject(env.GAME_ROOM.getByName(id), (_i, state) =>
       state.storage.sql.exec(`SELECT version FROM _dk_schema`).toArray(),
     );
-    expect(schemaRows).toEqual([{ version: 2 }]);
+    expect(schemaRows).toEqual([{ version: 3 }]);
+  });
+});
+
+// Slice 3.3 — non-destructive participants migration v2 → v3 (docs/SLICE_3_3_DESIGN.md §3.2).
+
+/** Recreates the exact v2 participants table with `rows` and sets `_dk_schema.version = 2`. */
+async function v2Room(
+  prefix: string,
+  rows: { id: string; connectionId: string; joinedAt: number; data: string }[],
+  options: { readonly obstacle?: boolean } = {},
+): Promise<string> {
+  const id = `${prefix}-${String(++counter)}`;
+  expect((await createRoom(env.SESSION_ROOM, id)).ok).toBe(true);
+  await runInDurableObject(env.SESSION_ROOM.getByName(id), (_instance, state) => {
+    const sql = state.storage.sql;
+    state.storage.transactionSync(() => {
+      sql.exec(`DROP TABLE _dk_participants`);
+      // Exact schema v1/v2 DDL of _dk_participants (room-store.ts, migration step 1).
+      sql.exec(`CREATE TABLE _dk_participants (
+         participant_id TEXT PRIMARY KEY,
+         connection_id TEXT NOT NULL,
+         joined_at INTEGER NOT NULL,
+         data TEXT NOT NULL
+       ) STRICT`);
+      for (const row of rows) {
+        sql.exec(
+          `INSERT INTO _dk_participants (participant_id, connection_id, joined_at, data) VALUES (?, ?, ?, ?)`,
+          row.id,
+          row.connectionId,
+          row.joinedAt,
+          row.data,
+        );
+      }
+      sql.exec(`UPDATE _dk_schema SET version = 2`);
+      if (options.obstacle === true) {
+        // Occupies the name of the last v3 statement: the step fails after its ALTERs ran.
+        sql.exec(`CREATE INDEX _dk_participants_expiry ON _dk_requests (created_at)`);
+      }
+    });
+  });
+  await evictDurableObject(env.SESSION_ROOM.getByName(id));
+  return id;
+}
+
+async function participantsTable(id: string) {
+  return runInDurableObject(env.SESSION_ROOM.getByName(id), (_instance, state) => {
+    const sql = state.storage.sql;
+    return {
+      version: sql.exec<{ version: number }>(`SELECT version FROM _dk_schema`).one().version,
+      columns: sql
+        .exec<{ name: string }>(`SELECT name FROM pragma_table_info('_dk_participants')`)
+        .toArray()
+        .map((c) => c.name),
+      rows: sql
+        .exec(
+          `SELECT participant_id, connection_id, joined_at, data FROM _dk_participants ORDER BY participant_id`,
+        )
+        .toArray(),
+    };
+  });
+}
+
+describe("participants migration v2 → v3 (MG1–MG5)", () => {
+  const data = '{"name":"ünï","role":"player"}';
+
+  it("MG1: keeps every row byte-for-byte; rows without a socket become disconnected", async () => {
+    const id = await v2Room("mg1", [
+      { id: "alice", connectionId: "c-a", joinedAt: 111, data },
+      { id: "bob", connectionId: "c-b", joinedAt: 222, data: '{"name":"bob","role":"host"}' },
+    ]);
+    const after = await participantsTable(id);
+    expect(after.version).toBe(3);
+    expect(after.columns).toEqual([
+      "participant_id",
+      "connection_id",
+      "joined_at",
+      "data",
+      "status",
+      "disconnected_at",
+      "expires_at",
+      "resume_token_hash",
+    ]);
+    expect(after.rows).toEqual([
+      { participant_id: "alice", connection_id: "c-a", joined_at: 111, data },
+      {
+        participant_id: "bob",
+        connection_id: "c-b",
+        joined_at: 222,
+        data: '{"name":"bob","role":"host"}',
+      },
+    ]);
+    // No socket survived the upgrade: the constructor reconciled both rows (grace > 0).
+    const rows = await sessionRows(env.SESSION_ROOM.getByName(id));
+    expect(rows.map((r) => [r.status, r.hash_bytes])).toEqual([
+      ["disconnected", null],
+      ["disconnected", null],
+    ]);
+  });
+
+  it("MG2/MG3: a failing v3 step rolls back to v2; fixing it migrates on the next start", async () => {
+    const id = await v2Room("mg2", [{ id: "alice", connectionId: "c-a", joinedAt: 1, data }], {
+      obstacle: true,
+    });
+    expect(await getRoomInfo(env.SESSION_ROOM, id)).toMatchObject({
+      ok: false,
+      error: { code: "STORAGE_UNAVAILABLE" },
+    });
+    const failed = await participantsTable(id);
+    expect(failed.version).toBe(2);
+    expect(failed.columns).toEqual(["participant_id", "connection_id", "joined_at", "data"]);
+    expect(failed.rows).toEqual([
+      { participant_id: "alice", connection_id: "c-a", joined_at: 1, data },
+    ]);
+
+    await runInDurableObject(env.SESSION_ROOM.getByName(id), (_instance, state) => {
+      state.storage.sql.exec(`DROP INDEX _dk_participants_expiry`);
+    });
+    await evictDurableObject(env.SESSION_ROOM.getByName(id));
+    expect((await getRoomInfo(env.SESSION_ROOM, id)).ok).toBe(true);
+    const fixed = await participantsTable(id);
+    expect(fixed.version).toBe(3);
+    expect(fixed.rows).toEqual(failed.rows);
+  });
+
+  it("MG4: a database newer than the code is refused untouched", async () => {
+    const id = `mg4-${String(++counter)}`;
+    expect((await createRoom(env.SESSION_ROOM, id)).ok).toBe(true);
+    await runInDurableObject(env.SESSION_ROOM.getByName(id), (_instance, state) => {
+      state.storage.sql.exec(`UPDATE _dk_schema SET version = 4`);
+    });
+    await evictDurableObject(env.SESSION_ROOM.getByName(id));
+    expect(await getRoomInfo(env.SESSION_ROOM, id)).toMatchObject({
+      ok: false,
+      error: { code: "STORAGE_UNAVAILABLE" },
+    });
+    await runInDurableObject(env.SESSION_ROOM.getByName(id), (_instance, state) => {
+      state.storage.sql.exec(`UPDATE _dk_schema SET version = 3`);
+    });
+  });
+
+  it("MG5: a live socket with a v1 attachment is read as an admitted connection", async () => {
+    const id = `mg5-${String(++counter)}`;
+    expect((await createRoom(env.GAME_ROOM, id)).ok).toBe(true);
+    const alice = await join(env.GAME_ROOM, id, "alice");
+    await runInDurableObject(env.GAME_ROOM.getByName(id), (_instance, state) => {
+      for (const ws of state.getWebSockets("dk")) {
+        const a = ws.deserializeAttachment() as Record<string, unknown>;
+        ws.serializeAttachment({
+          v: 1,
+          roomId: a.roomId,
+          participantId: a.participantId,
+          connectionId: a.connectionId,
+        });
+      }
+    });
+    await evictDurableObject(env.GAME_ROOM.getByName(id));
+    expect(await alice.request("counter:inc", {})).toMatchObject({ ok: true });
+    const info = await getRoomInfo(env.GAME_ROOM, id);
+    expect(info.ok && info.value.participantCount).toBe(1);
+    alice.close();
   });
 });

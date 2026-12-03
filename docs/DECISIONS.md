@@ -277,7 +277,7 @@ Create one numbered ADR per material decision. Do not silently change accepted d
 - Decision:
   - The idempotency key is `(participantId, requestId)` per room. The fingerprint is SHA-256 of the canonical JSON of `["dk-fp-1", type, raw payload]`.
   - The ledger `_dk_requests` (schema v2) stores the fingerprint, the encoded result, `result_status` (`stored` / `evicted` / `too-large`), `state_version` and a per-participant `seq`, written in the same transaction as the state change.
-  - Same fingerprint → replay (`replayed: true`, original `stateVersion`, no events). Different fingerprint → `IDEMPOTENCY_CONFLICT`. In-flight duplicate → wait, then decide from SQLite. Rejections are not recorded.
+  - Same fingerprint → replay (`replayed: true`, original `stateVersion`, no events). Different fingerprint → `IDEMPOTENCY_CONFLICT`. In-flight duplicate → wait, then decide from SQLite. Rejections are not recorded. _(Amended by ADR-0022 / D11: these in-flight rules apply only to a claim held by the participant's current connection. A claim held by a replaced connection is taken over, not waited for or conflicted with.)_
   - Claims are taken only by the running head of a connection queue, and a claim holder never waits, so the waits cannot deadlock. A replaced connection's in-flight request aborts at the in-transaction re-check (Q8).
   - **Option B:**
     - Retention is 10 min (`requestIdRetentionMs`).
@@ -316,8 +316,36 @@ Create one numbered ADR per material decision. Do not silently change accepted d
   - `dk:sync` is rate-limited per participant in memory (capacity 3, refill 1/s), checked on arrival before queueing. Phase 4 replaces it.
 - Consequences: no storage schema change (v2) and no new error codes. Views are the application's access control for state; application events are not filtered. Large views × many participants are outside the supported scale until Phase 5 measurements. Nothing here is verified on Cloudflare production.
 
+## ADR-0022: Session model — participant-bound sessions with an opt-in reconnect grace period (Slice 3.3)
+
+- Status: Accepted (2026-12-03; design: [SLICE_3_3_DESIGN.md](SLICE_3_3_DESIGN.md), decisions D1–D31). Supersedes the draft in PHASE_3_DESIGN.md.
+- Decision:
+  - A session is the participant row (D1). Schema v3 adds `status` (`connected` / `disconnected`), `disconnected_at`, `expires_at` and `resume_token_hash` with a non-destructive migration in one transaction (D5, D24).
+  - `reconnectGraceMs` defaults to **0**, which keeps the previous admission behaviour (D6): single-step admission with no `dk:hello` handshake and no session hold. It does not exempt grace-0 rooms from D11, which changes how a replacement interacts with an in-flight request id. With a grace period, a dropped connection marks the participant disconnected (`onDisconnect`), keeps its seat, and expires after the grace period (`onLeave("expired")`) through an SDK-owned alarm plus lazy expiry (D7).
+  - `dk:leave` is the only explicit leave (`onLeave("left")`, close 1000) (D8).
+  - Every lifecycle transition is fenced inside its transaction on `(connection_id, status)` or `expires_at`, so close, error, reconciliation and alarm commit a disconnect exactly once (D22, D23).
+  - Storage failures on lifecycle paths never escape a handler: admission answers 4500, disconnects are repaired by reconciliation derived from SQLite and live sockets (D2, D3, D28).
+  - The alarm is recomputed from durable deadlines and serialized; nobody owns "their" alarm time (D20). The SDK's `alarm()` is an own, non-writable property of the instance; subclass overrides are ignored and reported (D21).
+  - A new connection never waits for an in-flight request of a connection that is no longer current (D11). This applies to **every** room, including `reconnectGraceMs: 0`.
+    - If the old request committed first, the ledger replays it, or answers `IDEMPOTENCY_CONFLICT` for a different payload.
+    - If it did not commit, the new connection takes the id over, even with a different payload.
+    - The replaced request is blocked by the current-connection check (Q8) and never commits.
+    - This amends ADR-0019's "in-flight duplicate → wait" and "in-flight different fingerprint → conflict" for claims held by a replaced connection.
+- Amendment to PHASE_3_DESIGN Q9 (D25): "The Worker authenticates every connection. A resume token is an additional proof of session continuity, issued and verified by the room, never a substitute for Worker authentication. Guest identities remain out of scope."
+- Consequences: rooms that enable a grace period hold seats for disconnected participants, and their clients must perform the `dk:hello` handshake (ADR-0024). Nothing here is verified on Cloudflare production.
+
 ## ADR-0023: `dk:sync-error` instead of silence or disconnect for failed snapshots
 
 - Status: Accepted (2026-12-02, Slice 3.2 D3)
 - Decision: when a recipient's snapshot for version N cannot be built (`view-failed`) or is skipped by the fan-out budget (`fanout-budget`), that recipient gets `dk:sync-error { stateVersion: N, code: "INTERNAL_ERROR", reason }` in the `dk:state` slot, followed by its events. The payload never carries error text or state; details go to `onError` (`phase: "sync"`).
 - Consequences: every recipient gets exactly one sync-status frame per state-changing commit, so versions stay gap-free. Silence would hide a stale client; closing the socket would turn a view bug into a reconnect storm.
+
+## ADR-0024: Resume tokens in an in-band handshake (Slice 3.3)
+
+- Status: Accepted (2026-12-03; design: [SLICE_3_3_DESIGN.md](SLICE_3_3_DESIGN.md) §3.5–§3.8, D15–D19, D26–D31)
+- Decision:
+  - In rooms with `reconnectGraceMs > 0`, an upgrade is accepted into a **pending** state recorded in the socket attachment. Nothing is written to SQLite until the first frame, `dk:hello { resumeToken? }`, is decided (D26). Pending sockets hold no seat; only `dk:hello` is accepted before authentication; a 10 s deadline and a limit of 64 pending sockets per room apply.
+  - The resume token is 32 random bytes (base64url), sent once in `dk:welcome.resume`, stored only as SHA-256 in the participant's own row, and rotated by every deciding transaction (strict single use, D15, D17).
+  - Outcomes: valid token → recovery (`resumed: true`); no token → new join, or supersede of the existing session for the Worker-authenticated participant (`rejoin: true, resumed: false`, no `onLeave`, state and seat kept); invalid, reused, foreign or expired token → `RESUME_REJECTED` (401 / 4401), nothing changes (D16, D19, D27).
+  - The token never travels in URLs, headers, subprotocols or cookies (D18). The application's client sends `dk:hello`; DurableKit ships browser-safe helpers in `durablekit/protocol` and no client SDK (D29). `connectToRoom` is unchanged.
+- Consequences: one extra round trip in grace-enabled rooms; enabling grace is a coordinated client change. The token proves continuity, not identity: anyone the Worker authenticates as a participant can supersede that participant's session, as replacement already allowed. Nothing here is verified on Cloudflare production.

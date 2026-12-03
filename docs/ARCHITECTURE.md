@@ -36,7 +36,7 @@ frame ─▶ size/binary/JSON/envelope checks (sync)
       ─▶ per-connection FIFO
       ─▶ dk:sync (sync rooms): room open · current connection → read state → view → response (read-only)
       ─▶ pre-checks: handler exists · room open · sender is the current connection
-      ─▶ idempotency (Slice 3.1): fingerprint → claim id inside the queue (or wait) → ledger: replay / conflict / unavailable / limit
+      ─▶ idempotency (Slice 3.1): fingerprint → claim id inside the queue (wait only for a holder on the current connection; take over a replaced one's claim, D11) → ledger: replay / conflict / unavailable / limit
       ─▶ payload parse (sync)
       ─▶ validate(ctx with read-only snapshot)  ← may await; state can change meanwhile
       ─▶ critical section (sync, one transactionSync):
@@ -143,6 +143,34 @@ commit
   - A `RATE_LIMITED` reply can arrive before responses to requests still queued on the same connection. This matches envelope errors; match responses by `id`.
   - Other message types have no rate limit yet (Phase 4).
 - Rooms without `sync` never touch a bucket. There, `dk:sync` gets `UNKNOWN_MESSAGE_TYPE` from the queue, exactly as before Slice 3.2.
+
+## Sessions and the handshake (Slice 3.3, ADR-0022, ADR-0024)
+
+**Admission (`fetch`).** Never throws: an unexpected failure becomes close 4500.
+
+- Grace 0: reconcile (guarded) → lazy expiry → accept the socket (`active` attachment) → capacity → join transaction.
+- Grace > 0: accept the socket with a `pending` attachment that carries the Worker identity and a `helloDeadline`. Nothing is written.
+
+**Handshake (`webSocketMessage` on a pending socket).**
+
+1. On arrival, synchronously: deadline, size and parse checks. The socket is then marked deciding.
+2. Hash the presented token and a fresh token (async, no storage).
+3. Decide synchronously in one transaction: recovery, supersede, new join or `RESUME_REJECTED`.
+4. The attachment becomes `active`.
+5. Frames that arrived meanwhile wait on the connection's FIFO chain.
+
+**Lifecycle transitions.** One shared helper runs every lifecycle transition (disconnect, leave, expiry):
+
+1. a fence inside the transaction (connection id and status, or `expires_at <= now`);
+2. the hook;
+3. if the hook fails, a retry without it, so the state change always happens.
+
+**Alarm.**
+
+- `alarm` is an own non-writable property set in the constructor.
+- The wanted time is `min(next expiry, pending deadlines, repair hint)`, recomputed on a serial chain.
+- `setAlarm` failures are retried with bounded back-off.
+- Failed alarm runs back off so storage outages cannot cause a tight loop.
 
 ## Storage design guidance
 

@@ -28,6 +28,60 @@ DurableKit clients and rooms exchange JSON text frames over one WebSocket. The p
 
 If the join is refused, the client instead receives one error response with `id: null`, and the socket then closes with a 44xx/45xx code (see [Close codes](#close-codes)). Browsers cannot read the HTTP status of a failed upgrade, so the close code is the reliable signal. A non-WebSocket request to the room gets HTTP 426 `UPGRADE_REQUIRED`.
 
+In rooms with a reconnect grace period, the client must first send `dk:hello`; see [Handshake and session recovery](#handshake-and-session-recovery-slice-33).
+
+## Handshake and session recovery (Slice 3.3)
+
+Experimental, opt-in per room with `reconnectGraceMs > 0` (default `0`). Rooms with grace `0` behave exactly as described above; a `dk:hello` sent there is answered with `INVALID_MESSAGE` (`details.reason: "handshake-not-enabled"`). Verified only in local workerd tests, not on Cloudflare.
+
+**Handshake.** After the socket opens, the first frame must be `dk:hello` (build it with `encodeHello(token?)` from `durablekit/protocol`):
+
+```json
+{ "v": 1, "type": "dk:hello", "payload": { "resumeToken": "<43 characters>" } }
+```
+
+- Omit the token (`payload: {}`) on a first connection or after losing it.
+- Until `dk:hello` is decided, the connection is **pending**: it holds no seat, receives nothing, and changes nothing in the room.
+- The hello frame:
+  - must be a text frame of at most `MAX_HELLO_BYTES` (1 024);
+  - must arrive within `HELLO_TIMEOUT_MS` (10 s) of the upgrade, judged by arrival time.
+- Anything else as the first frame closes the socket with **1008 `HANDSHAKE_REQUIRED`**: application messages, `dk:sync`, `dk:leave`, binary, oversized or unparsable frames.
+- A late hello closes with **1008 `HANDSHAKE_TIMEOUT`**.
+- At most 64 sockets per room may be pending. Above that, the upgrade closes **4429 `RATE_LIMITED`** (`details.reason: "handshake-pending-limit"`).
+- Frames sent right after `dk:hello` are processed after a successful decision, in order. They are dropped if the decision fails.
+- A second `dk:hello` gets `INVALID_MESSAGE` (`details.reason: "handshake-complete"`).
+
+**Outcomes.** The participant is the one your Worker authenticated; the token never selects it.
+
+| `dk:hello`                     | Existing seat for the participant | Result                                                                                                                 |
+| ------------------------------ | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| valid token                    | connected or within grace         | **recovery**: `dk:welcome` with `rejoin: true, resumed: true`; an older socket closes 4001                             |
+| no token                       | none                              | **new join** (capacity checked)                                                                                        |
+| no token                       | connected or within grace         | **supersede**: `rejoin: true, resumed: false`; seat, `joinedAt` and room state are kept; an older socket closes 4001   |
+| invalid / used / expired token | any                               | error `RESUME_REJECTED`, then close **4401**. Nothing changes. Reconnect with `encodeHello()` (no token) to supersede. |
+
+**Resume tokens.**
+
+- In grace rooms, every `dk:welcome` carries `resume: { token, graceMs }` and `resumed`. Read them with `readResumeInfo(welcome)`.
+- Store the new token immediately, replacing the previous one: the previous token is already invalid. Tokens are single-use.
+- The room stores only the token's SHA-256.
+- A token is valid while the session is connected, or disconnected and within its grace period.
+- `dk:leave`, expiry, supersede and room close revoke the token.
+- If the welcome is lost after the server rotated the token, the old token gets `RESUME_REJECTED`. A token-less `dk:hello` then supersedes, with nothing lost.
+
+**Disconnects (grace > 0).** A lost socket marks the participant disconnected and runs `onDisconnect`. The seat and room state are kept until the participant reconnects, or until the grace period ends (`onLeave` reason `"expired"`). Disconnected participants receive no frames.
+
+## Leaving: `dk:leave`
+
+`{ "v": 1, "type": "dk:leave", "id": "<request id>" }` (`encodeLeave(id)`) ends the membership in any room:
+
+- `onLeave` runs with reason `"left"`;
+- the sender receives the response `result: null`;
+- the other participants receive their `dk:state` and the events;
+- the socket closes **1000**.
+
+It is not recorded in the idempotency ledger. If storage fails, the client gets `INTERNAL_ERROR` and the socket stays open. A payload other than absent/`null` is `INVALID_MESSAGE`.
+
 ## Client → server: request
 
 ```json
@@ -83,19 +137,33 @@ Every request gets exactly one response with the same `id`, unless the connectio
 
 The request `id` is an idempotency key, scoped to **one participant in one room**. Within `requestIdRetentionMs` (default 10 minutes), the server behaves as follows:
 
-| You send the same `id` again with…                     | You get                                                                                                                                                    |
-| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| the same `type` and payload, after it was applied      | The **original** response again, with `"replayed": true` and the original `stateVersion`. The handler does not run again, and no events are re-sent.       |
-| the same `type` and payload while it is still running  | The server waits for the original. If it committed, you get the replay. If it did not (for example, its connection was replaced), your request runs fresh. |
-| a different `type` or payload                          | `IDEMPOTENCY_CONFLICT`. Nothing runs.                                                                                                                      |
-| an id whose result is no longer stored                 | `REQUEST_RESULT_UNAVAILABLE` (`details.reason`: `evicted`, `result-too-large` or `legacy`). It was applied; it is never re-run.                            |
-| any `id` whose original was **rejected** with an error | A fresh evaluation. Rejections have no side effects, so they are not recorded.                                                                             |
+| You send the same `id` again with…                     | You get                                                                                                                                                       |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| the same `type` and payload, after it was applied      | The **original** response again, with `"replayed": true` and the original `stateVersion`. The handler does not run again, and no events are re-sent.          |
+| the same `type` and payload while it is still running  | On your **current** connection: the server waits for the original, then replays it or (if it did not commit) runs yours. On a replaced connection: see below. |
+| a different `type` or payload                          | `IDEMPOTENCY_CONFLICT` if the original committed, or is still running on your current connection. Nothing runs. On a replaced connection: see below.          |
+| an id whose result is no longer stored                 | `REQUEST_RESULT_UNAVAILABLE` (`details.reason`: `evicted`, `result-too-large` or `legacy`). It was applied; it is never re-run.                               |
+| any `id` whose original was **rejected** with an error | A fresh evaluation. Rejections have no side effects, so they are not recorded.                                                                                |
 
 How "same payload" is decided:
 
 - The server takes the payload exactly as received, before your handler parses it.
 - It computes `SHA-256` over the canonical JSON of `["dk-fp-1", type, payload]`: object keys sorted, numbers in JavaScript form, a missing payload counted as `null`.
 - So `{"a":1,"b":2}` and `{"b":2,"a":1}` are the same payload, as are `1` and `1.0`.
+
+### Connection replacement (D11)
+
+These rules apply in **every** room, whatever `reconnectGraceMs` is. A participant has one current connection, and a new connection for the same participant replaces the old one. That happens through a grace-0 rejoin, or through a recovery or supersede in a grace room. When a request id is still in use on the old connection, the outcome depends on whether that request committed:
+
+| Situation                                                               | What happens                                                                                                                                                                                                                                                                                     |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| The old connection's request **committed** before the replacement       | The ledger decides as usual. The same `type` and payload get a replay (`replayed: true`); a different one gets `IDEMPOTENCY_CONFLICT`. It never runs again.                                                                                                                                      |
+| The old connection's request had **not committed** when it was replaced | The new connection does not wait for it. It takes over the request id and runs its own request through the normal ledger decision. This holds even with a **different** payload. From then on the id is bound to whatever the new connection committed.                                          |
+| A **late** request from the replaced connection                         | Blocked by the "current connection" check. That check runs when the request reaches the head of its connection's queue, again before the id is claimed, and again inside the commit transaction. It never commits and leaves no ledger row. If its socket is still open, it answers `FORBIDDEN`. |
+
+So whether a different payload for the same id gets `IDEMPOTENCY_CONFLICT` or is taken over depends on the original. If the original committed, or is still running on the participant's current connection, the answer is `IDEMPOTENCY_CONFLICT`. If the original was running on a connection that has since been replaced, it can no longer commit, so the new request takes the id over. Either way a request id is applied at most once.
+
+`reconnectGraceMs: 0` keeps single-step admission, with no `dk:hello` handshake (sending one gets `INVALID_MESSAGE`, `handshake-not-enabled`). It does **not** keep the pre-3.3 behaviour on replacement exactly. Before Slice 3.3 a retry on the new connection waited for the replaced connection's request to settle, and a different payload got `IDEMPOTENCY_CONFLICT` at once. Both are now replaced by the takeover above.
 
 Limits per participant:
 
@@ -184,23 +252,24 @@ Client rules:
 
 ## Close codes
 
-| Code | Meaning                                                                                                       |
-| ---- | ------------------------------------------------------------------------------------------------------------- |
-| 1000 | Normal close, initiated by either side. The server always completes the close handshake.                      |
-| 1009 | Frame larger than `maxMessageBytes`.                                                                          |
-| 1011 | Server-side connection metadata was missing or invalid.                                                       |
-| 4001 | `SESSION_REPLACED`: the same participant connected again; this older connection was replaced.                 |
-| 4400 | `INVALID_REQUEST`, or an application-defined error code that rejected the join (the reason carries the code). |
-| 4401 | `UNAUTHORIZED`: no participant identity (the Worker did not use `connectToRoom`).                             |
-| 4403 | `FORBIDDEN`: the join was rejected by `onJoin`.                                                               |
-| 4404 | `ROOM_NOT_FOUND`                                                                                              |
-| 4409 | `ROOM_FULL`                                                                                                   |
-| 4410 | `ROOM_CLOSED`: the room was closed (also sent to every connected socket when it closes).                      |
-| 4429 | `RATE_LIMITED`: reserved as a close code; `RATE_LIMITED` is currently only an error response.                 |
-| 4500 | `INTERNAL_ERROR`                                                                                              |
-| 4503 | `STORAGE_UNAVAILABLE`                                                                                         |
+| Code | Meaning                                                                                                                     |
+| ---- | --------------------------------------------------------------------------------------------------------------------------- |
+| 1000 | Normal close, initiated by either side (also after `dk:leave`). The server always completes the close handshake.            |
+| 1008 | Handshake violation in grace rooms: reason `HANDSHAKE_REQUIRED` or `HANDSHAKE_TIMEOUT` (not error codes).                   |
+| 1009 | Frame larger than `maxMessageBytes`.                                                                                        |
+| 1011 | Server-side connection metadata was missing or invalid.                                                                     |
+| 4001 | `SESSION_REPLACED`: the same participant connected again; this older connection was replaced.                               |
+| 4400 | `INVALID_REQUEST`, or an application-defined error code that rejected the join (the reason carries the code).               |
+| 4401 | `UNAUTHORIZED`: no participant identity (the Worker did not use `connectToRoom`); or `RESUME_REJECTED` (reason says which). |
+| 4403 | `FORBIDDEN`: the join was rejected by `onJoin`.                                                                             |
+| 4404 | `ROOM_NOT_FOUND`                                                                                                            |
+| 4409 | `ROOM_FULL`                                                                                                                 |
+| 4410 | `ROOM_CLOSED`: the room was closed (also sent to every connected socket when it closes).                                    |
+| 4429 | `RATE_LIMITED`: too many sockets waiting for `dk:hello` (`handshake-pending-limit`); otherwise a response.                  |
+| 4500 | `INTERNAL_ERROR`                                                                                                            |
+| 4503 | `STORAGE_UNAVAILABLE`                                                                                                       |
 
-The close **reason** is always the error code string, for example `ROOM_FULL`. Codes 4400–4599 are `4000 + HTTP status`.
+The close **reason** is the error code string, for example `ROOM_FULL` (1008 carries a handshake reason instead). Codes 4400–4599 are `4000 + HTTP status`.
 
 ## Versioning policy
 

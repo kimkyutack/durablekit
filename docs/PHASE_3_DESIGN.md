@@ -1,6 +1,6 @@
 # Phase 3 Design — Idempotency, Authoritative State, State Sync, Session Recovery
 
-Status: **Partially approved** (decisions recorded 2026-12-02, see [§8](#8-maintainer-decisions)). Slice 3.0 is **implemented**. Slices 3.1–3.3 are not. The ADR drafts in [§7](#7-adr-drafts) stay **Proposed** until each slice lands and the maintainer accepts it; they are not in `docs/DECISIONS.md` yet.
+Status: **Partially approved** (decisions recorded 2026-12-02, see [§8](#8-maintainer-decisions)). Slice 3.0 is **implemented**. Slices 3.1 and 3.2 are implemented. Slice 3.3 is implemented (local tests only) as designed in `docs/SLICE_3_3_DESIGN.md`, which supersedes §D here (resume tokens are now part of it). The ADR drafts in [§7](#7-adr-drafts) stay **Proposed** until each slice lands and the maintainer accepts it; they are not in `docs/DECISIONS.md` yet.
 
 Inputs:
 

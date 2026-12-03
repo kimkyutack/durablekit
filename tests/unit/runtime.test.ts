@@ -50,6 +50,16 @@ describe("package entry points", () => {
         "RESERVED_TYPE_PREFIX",
         "RoomError",
         "SUPPORTED_PROTOCOL_VERSIONS",
+        // Slice 3.3 handshake helpers (option B, SLICE_3_3_DESIGN §3.7).
+        "HANDSHAKE_CLOSE_REASONS",
+        "HELLO_MESSAGE_TYPE",
+        "HELLO_TIMEOUT_MS",
+        "LEAVE_MESSAGE_TYPE",
+        "MAX_HELLO_BYTES",
+        "RESUME_TOKEN_PATTERN",
+        "encodeHello",
+        "encodeLeave",
+        "readResumeInfo",
         "closeRoom",
         "connectToRoom",
         "createRoom",
@@ -72,6 +82,16 @@ describe("package entry points", () => {
         "REQUEST_ID_PATTERN",
         "RESERVED_TYPE_PREFIX",
         "SUPPORTED_PROTOCOL_VERSIONS",
+        // Slice 3.3 handshake helpers (option B, SLICE_3_3_DESIGN §3.7).
+        "HANDSHAKE_CLOSE_REASONS",
+        "HELLO_MESSAGE_TYPE",
+        "HELLO_TIMEOUT_MS",
+        "LEAVE_MESSAGE_TYPE",
+        "MAX_HELLO_BYTES",
+        "RESUME_TOKEN_PATTERN",
+        "encodeHello",
+        "encodeLeave",
+        "readResumeInfo",
       ].sort(),
     );
   });

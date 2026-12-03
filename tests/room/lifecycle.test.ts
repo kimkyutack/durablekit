@@ -366,7 +366,7 @@ describe("startup storage check", () => {
     }
     await runInDurableObject(stub, (_instance, state) => {
       expect(state.storage.sql.exec("SELECT version FROM _dk_schema").toArray()).toEqual([
-        { version: 2 },
+        { version: 3 },
       ]);
     });
   });

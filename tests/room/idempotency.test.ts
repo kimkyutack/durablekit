@@ -239,7 +239,7 @@ describe("connection replacement around a retry (B2, Q8)", () => {
     fresh.close();
   });
 
-  it("during: the retry waits for the claimed original, which aborts uncommitted; then it runs once", async () => {
+  it("during: the retry takes over the replaced original's claim (D11), which aborts uncommitted; it runs once", async () => {
     const id = await newRoom("repl-during");
     const old = await join(env.GAME_ROOM, id, "alice");
     old.send("counter:inc", { delayMs: 150 }, "X"); // claims X, then validates
@@ -251,9 +251,11 @@ describe("connection replacement around a retry (B2, Q8)", () => {
     );
     expect(response).toMatchObject({ ok: true, result: { counter: 1 } });
     expect(response).not.toHaveProperty("replayed");
-    // It waited for the original's claim (~130 ms left) before its own 150 ms validate.
-    expect(elapsed).toBeGreaterThanOrEqual(250);
+    // D11 (Slice 3.3): a claim of a connection that is no longer current is not waited for.
+    expect(elapsed).toBeLessThan(250);
+    await scheduler.wait(200); // the original finishes validating and hits its re-check
     expect((await readState(stub(id))).state.counter).toBe(1);
+    expect((await ledger(id)).map((r) => r.request_id)).toEqual(["X"]);
     fresh.close();
   });
 
@@ -289,15 +291,20 @@ describe("connection replacement around a retry (B2, Q8)", () => {
     fresh.close();
   });
 
-  it("a different payload on the new connection conflicts immediately with the in-flight original", async () => {
+  it("a different payload on the new connection takes over the uncommitted original (D11); only it applies", async () => {
     const id = await newRoom("repl-conflict");
     const old = await join(env.GAME_ROOM, id, "alice");
     old.send("counter:inc", { by: 1, delayMs: 200 }, "X");
     await scheduler.wait(20);
     const fresh = await join(env.GAME_ROOM, id, "alice");
     const [response, elapsed] = await timed(() => fresh.request("counter:inc", { by: 2 }, "X"));
-    expectError(response, "IDEMPOTENCY_CONFLICT");
+    // The replaced original can never commit (Q8), so the id is free for the new payload.
+    expect(response).toMatchObject({ ok: true, result: { counter: 2 } });
     expect(elapsed).toBeLessThan(150); // did not wait for the original
+    await scheduler.wait(250); // the original finishes validating and aborts at its re-check
+    expect((await readState(stub(id))).state.counter).toBe(2);
+    // The id is now bound to the new payload: the original payload conflicts.
+    expectError(await fresh.request("counter:inc", { by: 1 }, "X"), "IDEMPOTENCY_CONFLICT");
     fresh.close();
   });
 

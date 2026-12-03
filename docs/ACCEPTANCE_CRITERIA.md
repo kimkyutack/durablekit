@@ -26,7 +26,7 @@ Items still in progress carry a note on what is done and what is missing. Qualit
 - [x] All inbound client payloads are runtime validated. — _Envelope parser plus a required per-type `payload` parser._
 - [ ] Payload size and message rate are bounded. — _Size: yes (`maxMessageBytes`, 1009). Rate: only `dk:sync` is rate-limited (Slice 3.2, interim token bucket); general rate limiting is Phase 4._
 - [ ] Clients cannot directly mutate authoritative state. — _Phase 2: by construction, state only changes in server handlers. Slice 3.2: `dk:sync` is read-only (tests 28, 49 show state, version and ledger unchanged), client-sent `dk:` types other than `dk:sync` get `UNKNOWN_MESSAGE_TYPE`, and view output never flows back. Kept open until the Phase 3 review signs off the server-owned state APIs._
-- [x] Idempotency scope, retention, and conflict behavior are explicit. — _Slice 3.1: scope is (participant, request id) per room; retention is 10 min; 256 replayable results and 4 096 live ids per participant; replay, `IDEMPOTENCY_CONFLICT` and `REQUEST_RESULT_UNAVAILABLE` (docs/PROTOCOL.md › Idempotency, ADR-0019). Tested in `tests/room/idempotency.test.ts` and `migration.test.ts`; mutation-checked._
+- [x] Idempotency scope, retention, and conflict behavior are explicit. — _Slice 3.1: scope is (participant, request id) per room; retention is 10 min; 256 replayable results and 4 096 live ids per participant; replay, `IDEMPOTENCY_CONFLICT` and `REQUEST_RESULT_UNAVAILABLE` (docs/PROTOCOL.md › Idempotency, ADR-0019). Slice 3.3 D11 changes the rules on connection replacement: committed → replay or conflict; uncommitted → the new connection takes the id over; a late request from the old connection is blocked (PROTOCOL.md › Connection replacement). Tested in `tests/room/idempotency.test.ts` and `migration.test.ts`; mutation-checked._
 - [x] Persistence writes use transactional semantics where needed. — _Every transition is one `transactionSync`; rollback is tested for handler and join failures. Since Slice 3.0 the response frame is also encoded inside the transaction, so an unencodable or oversized result rolls back (B1, `tests/room/failure-handling.test.ts`)._
 - [x] Delivery guarantees are accurately documented (no false exactly-once claim). — _`docs/PROTOCOL.md` › Ordering and delivery._
 
@@ -49,6 +49,26 @@ Evidence is local only (workerd + SQLite under Vitest, `tests/room/sync.test.ts`
   - _A late `dk:sync` from a replaced connection, while a token is left, spends that token and gets `FORBIDDEN` without running a view (test 51, through an injected socket). The rate-limit check runs **before** connection authorization, so with an empty bucket the same frame gets `RATE_LIMITED` instead. That path follows from the code order and is not tested separately._
   - _**What test 53 proves:** in a room without `sync`, 10 rapid `dk:sync` requests all get `UNKNOWN_MESSAGE_TYPE` and none gets `RATE_LIMITED`. It does **not** directly verify that no internal bucket entry is created, because the bucket map is private. That follows from the code: the arrival check requires `sync` to be configured._
   - _**Limitations:** buckets are in memory (reset on eviction or restart), a replaced connection's late frames may consume tokens, `RATE_LIMITED` can overtake queued responses, and other message types have no rate limit yet._
+
+## Session recovery (Slice 3.3)
+
+Evidence is local only: workerd + SQLite under Vitest. The tests are:
+
+- `tests/room/handshake.test.ts`, `session.test.ts`, `alarm.test.ts`, `storage-failure.test.ts`;
+- `migration.test.ts` › MG;
+- `tests/unit/protocol-handshake.test.ts`.
+
+Nothing here is verified on Cloudflare (SLICE_3_3_DESIGN.md §11).
+
+- [x] Opt-in and backward compatible. — _`reconnectGraceMs` defaults to 0, which keeps single-step admission with the handshake disabled. All other pre-existing tests pass. Two Slice 3.1 tests were updated (maintainer-approved) to the D11 claim takeover. D11 applies in every room, grace 0 included, so grace 0 is **not** identical to pre-3.3 behaviour on connection replacement. Now a retry on the new connection does not wait for a replaced connection's uncommitted request, and a different payload takes over the id instead of getting `IDEMPOTENCY_CONFLICT`. "Applied at most once" is still asserted (`tests/room/idempotency.test.ts` › connection replacement)._
+- [x] Handshake: pending sockets write nothing, run no hooks and are bounded. — _H1–H9, H12, P1, P2, P8–P12; deadline judged on arrival._
+- [x] Resume tokens are single-use, hashed, participant-bound and never leaked. — _A1–A7, H13._
+- [x] Token loss never loses the seat or state within grace. — _T2–T5, W1, W4, W7–W9._
+- [x] Disconnect, expiry and leave are exactly-once and fenced against old connections. — _C1–C3, E1–E3, S, L1–L8._
+- [x] Lifecycle storage failures never throw into the runtime and are repaired. — _F-1 – F-5, AL7, AL14._
+- [x] One alarm slot, recomputed and owned by the SDK. — _AL1, AL2, AL4, AL6–AL10, AL12, AL13, AL15._
+- [x] Schema v2 → v3 migration is non-destructive and transactional. — _MG1–MG5._
+- [ ] Production verification of alarms, hibernation with pending sockets and close-event timing. — _Needs owner approval (SLICE_3_3_DESIGN.md §11)._
 
 ## Security
 

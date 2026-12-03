@@ -33,6 +33,12 @@ export const ERROR_CODES = {
     closeCode: 4401,
     description: "The request carries no participant identity.",
   },
+  RESUME_REJECTED: {
+    httpStatus: 401,
+    closeCode: 4401,
+    description:
+      "The resume token is not valid for this participant's session (unknown, already used, expired or revoked). Delete it and reconnect without a token.",
+  },
   FORBIDDEN: {
     httpStatus: 403,
     closeCode: 4403,
@@ -79,7 +85,7 @@ export const ERROR_CODES = {
     httpStatus: 429,
     closeCode: 4429,
     description:
-      "Too many requests. Currently emitted only when a participant's idempotency ledger is full (details.reason: idempotency-ledger-full); general rate limiting arrives in Phase 4.",
+      "Too many requests (details.reason: idempotency-ledger-full, sync-rate-limited or handshake-pending-limit); general rate limiting arrives in Phase 4.",
   },
   INTERNAL_ERROR: {
     httpStatus: 500,
@@ -101,8 +107,10 @@ export type ErrorCode = keyof typeof ERROR_CODES;
 
 /** WebSocket close codes used by DurableKit besides the per-error codes above. */
 export const CLOSE_CODES = {
-  /** RFC 6455 normal closure. */
+  /** RFC 6455 normal closure (also after `dk:leave`). */
   NORMAL: 1000,
+  /** RFC 6455 policy violation: a handshake error (reason: `HANDSHAKE_REQUIRED` / `HANDSHAKE_TIMEOUT`). */
+  POLICY_VIOLATION: 1008,
   /** A frame exceeded `maxMessageBytes`. */
   MESSAGE_TOO_LARGE: 1009,
   /** The connection's metadata was missing or invalid; the server cannot continue. */

@@ -3,11 +3,14 @@ import { expect } from "vitest";
 
 import {
   connectToRoom,
+  encodeHello,
+  readResumeInfo,
   type ErrorResponse,
   type EventMessage,
   type RoomNamespace,
   type ServerMessage,
   type SuccessResponse,
+  type WelcomePayload,
 } from "../../src/index.js";
 import type { PlayerData, TestState } from "./fixture/worker.js";
 
@@ -192,4 +195,69 @@ export function expectOk(
   message: SuccessResponse | ErrorResponse,
 ): asserts message is SuccessResponse {
   expect(message.ok, JSON.stringify(message)).toBe(true);
+}
+
+// ------------------------------------------------------------------ Slice 3.3 helpers
+
+/** Sends `dk:hello` (first frame of a grace-enabled connection). */
+export function hello(client: RoomTestClient, token?: string | null): void {
+  client.sendRaw(encodeHello(token));
+}
+
+export interface Admitted {
+  readonly client: RoomTestClient;
+  readonly welcome: WelcomePayload;
+  /** The next resume token (`dk:welcome.resume.token`). */
+  readonly token: string;
+}
+
+/** Connects to a grace-enabled room, sends `dk:hello`, and waits for `dk:welcome`. */
+export async function admit(
+  namespace: RoomNamespace,
+  roomId: string,
+  participantId: string,
+  token?: string | null,
+  data?: PlayerData,
+): Promise<Admitted> {
+  const client = await connectAs(namespace, roomId, participantId, data);
+  hello(client, token);
+  const welcome = (await client.event("dk:welcome")).payload as WelcomePayload;
+  const resume = readResumeInfo(welcome);
+  if (resume === null) throw new Error("dk:welcome without resume info");
+  return { client, welcome, token: resume.token };
+}
+
+export interface SessionRow {
+  readonly participant_id: string;
+  readonly connection_id: string;
+  readonly joined_at: number;
+  readonly data: string;
+  readonly status: string;
+  readonly disconnected_at: number | null;
+  readonly expires_at: number | null;
+  readonly hash_bytes: number | null;
+}
+
+/** Participant rows straight from SQLite (test-only introspection). */
+export async function sessionRows(
+  stub: DurableObjectStub<Rpc.DurableObjectBranded>,
+): Promise<SessionRow[]> {
+  return runInDurableObject(stub, (_instance, state) =>
+    state.storage.sql
+      .exec<SessionRow & Record<string, SqlStorageValue>>(
+        `SELECT participant_id, connection_id, joined_at, data, status, disconnected_at,
+                expires_at, length(resume_token_hash) AS hash_bytes
+         FROM _dk_participants ORDER BY participant_id`,
+      )
+      .toArray(),
+  );
+}
+
+/** Polls `check` until it returns true (state changes made by close events are async). */
+export async function eventually(check: () => Promise<boolean>, timeoutMs = 3000): Promise<void> {
+  const started = Date.now();
+  while (!(await check())) {
+    if (Date.now() - started > timeoutMs) throw new Error("condition not met in time");
+    await scheduler.wait(10);
+  }
 }

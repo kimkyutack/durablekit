@@ -4,7 +4,7 @@
  * Not public API.
  */
 
-export const STORAGE_SCHEMA_VERSION = 2;
+export const STORAGE_SCHEMA_VERSION = 3;
 
 /** Ordered migrations; entry `i` upgrades the schema from version `i` to `i + 1`. */
 const MIGRATIONS: readonly (readonly string[])[] = [
@@ -45,6 +45,16 @@ const MIGRATIONS: readonly (readonly string[])[] = [
     `ALTER TABLE _dk_requests ADD COLUMN seq INTEGER`,
     `CREATE INDEX _dk_requests_participant ON _dk_requests (participant_id, created_at)`,
     `CREATE INDEX _dk_requests_participant_seq ON _dk_requests (participant_id, seq)`,
+  ],
+  // v2 → v3: sessions (docs/SLICE_3_3_DESIGN.md §3.2). Non-destructive: existing rows become
+  // `connected` without a resume token; reconciliation then handles rows without a socket.
+  [
+    `ALTER TABLE _dk_participants ADD COLUMN status TEXT NOT NULL DEFAULT 'connected'
+       CHECK (status IN ('connected', 'disconnected'))`,
+    `ALTER TABLE _dk_participants ADD COLUMN disconnected_at INTEGER`,
+    `ALTER TABLE _dk_participants ADD COLUMN expires_at INTEGER`,
+    `ALTER TABLE _dk_participants ADD COLUMN resume_token_hash BLOB`,
+    `CREATE INDEX _dk_participants_expiry ON _dk_participants (status, expires_at)`,
   ],
 ];
 
@@ -90,11 +100,47 @@ export interface RoomRow {
   readonly stateVersion: number;
 }
 
+export type ParticipantStatus = "connected" | "disconnected";
+
 export interface ParticipantRow {
   readonly participantId: string;
+  /** The current connection, or the last one while `disconnected` (the event fence, D22). */
   readonly connectionId: string;
   readonly joinedAt: number;
   readonly dataJson: string;
+  readonly status: ParticipantStatus;
+  readonly disconnectedAt: number | null;
+  readonly expiresAt: number | null;
+  /** SHA-256 of the current resume token; `null` when the room has no grace period. */
+  readonly tokenHash: Uint8Array | null;
+}
+
+interface ParticipantSqlRow {
+  participant_id: string;
+  connection_id: string;
+  joined_at: number;
+  data: string;
+  status: ParticipantStatus;
+  disconnected_at: number | null;
+  expires_at: number | null;
+  resume_token_hash: ArrayBuffer | null;
+  [key: string]: SqlStorageValue;
+}
+
+const PARTICIPANT_COLUMNS =
+  "participant_id, connection_id, joined_at, data, status, disconnected_at, expires_at, resume_token_hash";
+
+function toParticipantRow(row: ParticipantSqlRow): ParticipantRow {
+  return {
+    participantId: row.participant_id,
+    connectionId: row.connection_id,
+    joinedAt: row.joined_at,
+    dataJson: row.data,
+    status: row.status,
+    disconnectedAt: row.disconnected_at,
+    expiresAt: row.expires_at,
+    tokenHash: row.resume_token_hash === null ? null : new Uint8Array(row.resume_token_hash),
+  };
 }
 
 export type StoreOpenResult =
@@ -235,50 +281,113 @@ export class RoomStore {
 
   listParticipants(): ParticipantRow[] {
     return this.#sql
-      .exec<{ participant_id: string; connection_id: string; joined_at: number; data: string }>(
-        `SELECT participant_id, connection_id, joined_at, data FROM _dk_participants ORDER BY joined_at, participant_id`,
+      .exec<ParticipantSqlRow>(
+        `SELECT ${PARTICIPANT_COLUMNS} FROM _dk_participants ORDER BY joined_at, participant_id`,
       )
       .toArray()
-      .map((row) => ({
-        participantId: row.participant_id,
-        connectionId: row.connection_id,
-        joinedAt: row.joined_at,
-        dataJson: row.data,
-      }));
+      .map(toParticipantRow);
   }
 
   getParticipant(participantId: string): ParticipantRow | null {
     const row = this.#sql
-      .exec<{ connection_id: string; joined_at: number; data: string }>(
-        `SELECT connection_id, joined_at, data FROM _dk_participants WHERE participant_id = ?`,
+      .exec<ParticipantSqlRow>(
+        `SELECT ${PARTICIPANT_COLUMNS} FROM _dk_participants WHERE participant_id = ?`,
         participantId,
       )
       .toArray()[0];
-    return row === undefined
-      ? null
-      : {
-          participantId,
-          connectionId: row.connection_id,
-          joinedAt: row.joined_at,
-          dataJson: row.data,
-        };
+    return row === undefined ? null : toParticipantRow(row);
   }
 
+  /** Seats: connected participants plus disconnected ones still in their grace period. */
   countParticipants(): number {
     return this.#sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM _dk_participants`).one().n;
   }
 
-  upsertParticipant(row: ParticipantRow): void {
+  countConnected(): number {
+    return this.#sql
+      .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM _dk_participants WHERE status = 'connected'`)
+      .one().n;
+  }
+
+  /**
+   * Admits a connection for a participant: insert, or take over the existing row (recovery,
+   * supersede, replacement). `joined_at` of an existing row is kept.
+   */
+  upsertParticipant(row: {
+    readonly participantId: string;
+    readonly connectionId: string;
+    readonly joinedAt: number;
+    readonly dataJson: string;
+    readonly tokenHash: Uint8Array | null;
+  }): void {
     this.#sql.exec(
-      `INSERT INTO _dk_participants (participant_id, connection_id, joined_at, data)
-       VALUES (?, ?, ?, ?)
+      `INSERT INTO _dk_participants
+         (participant_id, connection_id, joined_at, data, status, disconnected_at, expires_at, resume_token_hash)
+       VALUES (?, ?, ?, ?, 'connected', NULL, NULL, ?)
        ON CONFLICT (participant_id) DO UPDATE SET
-         connection_id = excluded.connection_id, data = excluded.data`,
+         connection_id = excluded.connection_id, data = excluded.data, status = 'connected',
+         disconnected_at = NULL, expires_at = NULL, resume_token_hash = excluded.resume_token_hash`,
       row.participantId,
       row.connectionId,
       row.joinedAt,
       row.dataJson,
+      row.tokenHash === null ? null : toArrayBuffer(row.tokenHash),
     );
+  }
+
+  /**
+   * Connected → disconnected, fenced on the connection (D22). Returns `false` when the row
+   * is gone, already disconnected, or owned by another connection.
+   */
+  markDisconnected(
+    participantId: string,
+    connectionId: string,
+    now: number,
+    expiresAt: number,
+  ): boolean {
+    return (
+      this.#sql.exec(
+        `UPDATE _dk_participants SET status = 'disconnected', disconnected_at = ?, expires_at = ?
+         WHERE participant_id = ? AND connection_id = ? AND status = 'connected'`,
+        now,
+        expiresAt,
+        participantId,
+        connectionId,
+      ).rowsWritten > 0
+    );
+  }
+
+  /** Removes a disconnected participant whose grace period ended (D23). */
+  expireParticipant(participantId: string, now: number): boolean {
+    return (
+      this.#sql.exec(
+        `DELETE FROM _dk_participants
+         WHERE participant_id = ? AND status = 'disconnected' AND expires_at <= ?`,
+        participantId,
+        now,
+      ).rowsWritten > 0
+    );
+  }
+
+  /** Disconnected participants whose grace period ended at or before `now`. */
+  listExpired(now: number): ParticipantRow[] {
+    return this.#sql
+      .exec<ParticipantSqlRow>(
+        `SELECT ${PARTICIPANT_COLUMNS} FROM _dk_participants
+         WHERE status = 'disconnected' AND expires_at <= ? ORDER BY expires_at, participant_id`,
+        now,
+      )
+      .toArray()
+      .map(toParticipantRow);
+  }
+
+  /** Earliest grace-period end among disconnected participants, or `null`. */
+  nextExpiry(): number | null {
+    return this.#sql
+      .exec<{ t: number | null }>(
+        `SELECT MIN(expires_at) AS t FROM _dk_participants WHERE status = 'disconnected'`,
+      )
+      .one().t;
   }
 
   deleteParticipant(participantId: string, connectionId: string): boolean {

@@ -38,7 +38,8 @@ A **participant** is a logical identity chosen by your Worker, such as a user id
 | Join (new participant)                  | Capacity check, then participant row + `onJoin` + state change in **one transaction**, then socket accepted, `dk:welcome` sent, queued events delivered. | `onJoin` (`rejoin: false`)              |
 | Join (same participant, new connection) | The participant row points to the new connection; the old socket closes with **4001 `SESSION_REPLACED`**. Does not count against capacity.               | `onJoin` (`rejoin: true`), no `onLeave` |
 | `onJoin` throws                         | The whole join rolls back: no row, no state change, no events. The socket closes with the error's close code.                                            | —                                       |
-| Client closes / socket errors           | Row removed and `onLeave` run in one transaction (`reason: "disconnected"`). The server always completes the close handshake.                            | `onLeave`                               |
+| Client closes / socket errors (grace 0) | Row removed and `onLeave` run in one transaction (`reason: "disconnected"`). The server always completes the close handshake.                            | `onLeave`                               |
+| `dk:leave` (any room)                   | Row removed and `onLeave` run in one transaction (`reason: "left"`); response `null`, then close 1000.                                                   | `onLeave`                               |
 | Socket vanishes without close event     | Found by reconciliation (below) and removed (`reason: "stale"`).                                                                                         | `onLeave`                               |
 | `onLeave` throws                        | The error is reported to `onError`. The participant is **still removed**.                                                                                | —                                       |
 
@@ -64,11 +65,38 @@ The constructor runs the startup storage check and schema migration (ADR-0016), 
 
 Snapshots are computed from SQLite on demand, so nothing about sync depends on memory: after eviction or hibernation, `dk:welcome` and `dk:sync` return the persisted version. The one exception is the interim `dk:sync` rate limiter, which lives in memory and resets (every participant back to a full burst of 3) when the object restarts.
 
+## Sessions with a reconnect grace period (Slice 3.3, experimental)
+
+With `reconnectGraceMs > 0`, a participant row is a session (see below). The default is `0`, and with it the admission and leave behaviour above applies unchanged. One exception: the D11 request-id takeover on connection replacement applies in every room, grace 0 included; see [PROTOCOL.md › Connection replacement](PROTOCOL.md#connection-replacement-d11). With a grace period, a participant row is a **session** with a status:
+
+```text
+pending socket ──dk:hello──▶ connected ──socket lost──▶ disconnected ──expires_at <= now──▶ removed (onLeave "expired")
+                                 ▲                          │
+                                 └──── dk:hello (token: recovery; no token: supersede) ◀┘
+connected ──dk:leave──▶ removed (onLeave "left")         any ──room close──▶ removed (no hook)
+```
+
+| Event                                | Effect                                                                                                                          | Hook                                       |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| Upgrade                              | Socket accepted as **pending**: no seat, nothing written. It must send `dk:hello` within 10 s (see [PROTOCOL.md](PROTOCOL.md)). | —                                          |
+| `dk:hello` decided                   | One transaction: row upserted, token hash rotated, `onJoin`, welcome built.                                                     | `onJoin` (`rejoin`, `resumed`)             |
+| Socket closes / errors / found stale | Status `disconnected`, `expires_at = now + grace` (fenced on the connection id; exactly once).                                  | `onDisconnect` (`cause`)                   |
+| `onDisconnect` throws                | Reported; the participant is **still** marked disconnected (without the hook's changes).                                        | —                                          |
+| Grace ends                           | Row removed by the alarm, or lazily before the next admission decision.                                                         | `onLeave` (`"expired"`)                    |
+| Reconnect within grace               | Seat, `joinedAt` and state kept; `participant.data` refreshed from the Worker identity.                                         | `onJoin` (`rejoin: true`), never `onLeave` |
+
+- Seats (`participantCount`, capacity) count connected **and** disconnected-in-grace participants. `connectedCount` and `pendingCount` are reported separately.
+- Snapshots and events go only to connected participants.
+- **Alarm.** The SDK owns `alarm()`. A subclass override is ignored and reported once.
+  - The single alarm slot is recomputed from SQLite and the live sockets: the earliest grace end, handshake deadline or repair time.
+  - Failed `setAlarm` calls are retried (1, 2, 4, 8, 16, 32 s). After that, correctness relies on lazy expiry until the next event.
+- **Storage failures.** Admission, the handshake, disconnects and the alarm never throw into the runtime. They report through `onError` (`phase`: `join`, `handshake`, `disconnect`, `alarm`, `leave`). A failed disconnect is repaired later from SQLite and the live sockets.
+
 ## What is not covered yet
 
 - **Done in Slice 3.1:** idempotent replay of results and conflict detection; see [PROTOCOL.md › Idempotency](PROTOCOL.md#idempotency).
+- **Done in Slice 3.3 (experimental, local tests only):** resume tokens and reconnect grace periods, `dk:leave`, alarm-based expiry.
 - **Phase 4:**
-  - resume tokens and reconnect grace periods (today a reconnect is a new join with `rejoin: true`);
-  - rate limiting (`RATE_LIMITED`);
+  - general rate limiting (`RATE_LIMITED`);
   - idle timeouts;
   - alarm-based cleanup of closed rooms.

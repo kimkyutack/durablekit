@@ -13,7 +13,8 @@ import {
 
 export interface PlayerData {
   readonly name: string;
-  readonly role: "host" | "player" | "banned";
+  /** `strict` (session fixture): refuses token-less takeovers in onJoin (Slice 3.3 T4). */
+  readonly role: "host" | "player" | "banned" | "strict";
 }
 
 export interface TestState {
@@ -31,6 +32,8 @@ export interface FixtureEnv {
   readonly SHORT_RETENTION_ROOM: DurableObjectNamespace<ShortRetentionRoom>;
   readonly KV_ROOM: DurableObjectNamespace<KvRoom>;
   readonly SYNC_ROOM: DurableObjectNamespace<SyncRoom>;
+  readonly SESSION_ROOM: DurableObjectNamespace<SessionRoom>;
+  readonly ALARM_OVERRIDE_ROOM: DurableObjectNamespace<AlarmOverrideRoom>;
 }
 
 /** Errors passed to onError, per isolate (read through the `takeErrors` RPC method). */
@@ -607,3 +610,108 @@ export default {
     });
   },
 } satisfies ExportedHandler<FixtureEnv>;
+
+// ------------------------------------------------------------------ Slice 3.3 session fixture
+
+export interface SessionState {
+  counter: number;
+  /** Hook calls in commit order, e.g. `join:alice:rejoin=false:resumed=false`. */
+  events: string[];
+  online: Record<string, boolean>;
+}
+
+/** Grace period of the session fixture; deadlines are moved in SQL instead of waiting. */
+export const SESSION_GRACE_MS = 60_000;
+
+function buildSessionRoom(): RoomDefinition<SessionState, PlayerData, FixtureEnv> {
+  const room = defineRoom<SessionState, PlayerData, FixtureEnv>({
+    initialState: () => ({ counter: 0, events: [], online: {} }),
+    maxParticipants: 3,
+    reconnectGraceMs: SESSION_GRACE_MS,
+    sync: {
+      view: (state, participant) => ({
+        counter: state.counter,
+        online: state.online,
+        me: participant.id,
+      }),
+    },
+    onJoin: (ctx) => {
+      const { data } = ctx.participant;
+      if (data.role === "banned") throw new RoomError("FORBIDDEN", "banned");
+      if (data.role === "strict" && ctx.rejoin && !ctx.resumed) {
+        throw new RoomError("FORBIDDEN", "Token-less takeover refused.");
+      }
+      ctx.state.events.push(
+        `join:${ctx.participant.id}:rejoin=${String(ctx.rejoin)}:resumed=${String(ctx.resumed)}`,
+      );
+      ctx.state.online[ctx.participant.id] = true;
+      ctx.broadcast("player:joined", { id: ctx.participant.id }, { exclude: [ctx.participant.id] });
+    },
+    onDisconnect: (ctx) => {
+      ctx.state.events.push(`disconnect:${ctx.participant.id}:${ctx.cause}`);
+      ctx.state.online[ctx.participant.id] = false;
+      ctx.broadcast("player:offline", { id: ctx.participant.id, cause: ctx.cause });
+      if (ctx.participant.data.name.includes("throw-disconnect")) {
+        throw new Error("onDisconnect exploded");
+      }
+    },
+    onLeave: (ctx) => {
+      ctx.state.events.push(`leave:${ctx.participant.id}:${ctx.reason}`);
+      ctx.state.online = Object.fromEntries(
+        Object.entries(ctx.state.online).filter(([id]) => id !== ctx.participant.id),
+      );
+      ctx.broadcast("player:left", { id: ctx.participant.id, reason: ctx.reason });
+      if (ctx.participant.data.name.includes("throw-leave")) throw new Error("onLeave exploded");
+    },
+    onError: record,
+  });
+  room.onMessage("counter:inc", {
+    payload: (input) => {
+      const body = object(input ?? {});
+      const by = body.by ?? 1;
+      if (typeof by !== "number" || !Number.isInteger(by)) {
+        throw new RoomError("INVALID_MESSAGE", "`by` must be an integer.");
+      }
+      return { by, delayMs: optionalDelay(body) };
+    },
+    validate: async (_ctx, payload) => {
+      if (payload.delayMs > 0) await scheduler.wait(payload.delayMs);
+    },
+    handler: (ctx, payload) => {
+      ctx.state.counter += payload.by;
+      return { counter: ctx.state.counter };
+    },
+  });
+  return room;
+}
+
+const sessionDefinition = buildSessionRoom();
+
+/** Overrides seen by the AL12 test (per isolate). */
+export const alarmOverrideCalls: string[] = [];
+
+export class SessionRoom extends sessionDefinition.DurableObject {
+  /** Test-only: drains errors recorded by onError in this isolate. */
+  takeErrors(): { message: string; info: ErrorInfo }[] {
+    return recordedErrors.splice(0, recordedErrors.length);
+  }
+  setFlags(next: { onErrorThrows?: boolean }): void {
+    if (next.onErrorThrows !== undefined) flags.onErrorThrows = next.onErrorThrows;
+  }
+}
+
+export class AlarmOverrideRoom extends buildSessionRoom().DurableObject {
+  // Deliberately overrides the SDK-owned alarm (D21): must never be called.
+  override alarm(): Promise<void> {
+    alarmOverrideCalls.push("override");
+    return Promise.resolve();
+  }
+
+  takeErrors(): { message: string; info: ErrorInfo }[] {
+    return recordedErrors.splice(0, recordedErrors.length);
+  }
+
+  overrideCalls(): string[] {
+    return [...alarmOverrideCalls];
+  }
+}
