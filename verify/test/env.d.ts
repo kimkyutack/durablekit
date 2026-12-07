@@ -11,7 +11,12 @@ declare global {
 
     interface GlobalProps {
       mainModule: typeof VerifyModule;
-      durableNamespaces: "VerifySessionRoom" | "VerifyControl";
+      durableNamespaces:
+        | "VerifySessionRoom"
+        | "VerifyIdle30Room"
+        | "VerifyIdle90Room"
+        | "AlarmProbe"
+        | "VerifyControl";
     }
   }
 }

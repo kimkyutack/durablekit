@@ -21,12 +21,18 @@
   "durable_objects": {
     "bindings": [
       { "name": "VERIFY_ROOM", "class_name": "VerifySessionRoom" },
+      { "name": "VERIFY_IDLE30", "class_name": "VerifyIdle30Room" },
+      { "name": "VERIFY_IDLE90", "class_name": "VerifyIdle90Room" },
+      { "name": "VERIFY_PROBE", "class_name": "AlarmProbe" },
       { "name": "VERIFY_CONTROL", "class_name": "VerifyControl" },
     ],
   },
   // Declarative SQLite-backed Durable Object classes (mutually exclusive with `migrations`).
   "exports": {
     "VerifySessionRoom": { "type": "durable-object", "storage": "sqlite" },
+    "VerifyIdle30Room": { "type": "durable-object", "storage": "sqlite" },
+    "VerifyIdle90Room": { "type": "durable-object", "storage": "sqlite" },
+    "AlarmProbe": { "type": "durable-object", "storage": "sqlite" },
     "VerifyControl": { "type": "durable-object", "storage": "sqlite" },
   },
 }

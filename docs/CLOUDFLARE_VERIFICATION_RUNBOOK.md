@@ -265,7 +265,7 @@ PLAN 12장의 결정 사항(U-1)을 따른다.
 
 ## R7. 정리 (G5 승인)
 
-1. 모든 `vrf-*` room에 `closeRoom`을 호출한다.
+1. 모든 `vrf-*` room에 `POST /v/rooms/<room>/close`를 호출한다. `vrf-probe-*`는 같은 경로가 `AlarmProbe`의 알람을 취소하고 기록을 지운다 (`POST /v/probes/<name>/reset`과 같다).
 2. `wrangler tail`을 종료하고, 로그를 보관할지 폐기할지 결정한다. 보관한다면 redaction 재검사를 통과한 것만 보관한다.
 3. `npx wrangler delete --config verify/wrangler.jsonc`를 실행한다. 되돌릴 수 없으므로 별도 승인이 필요하다.
 4. secret 잔존 여부를 확인한다.

@@ -4,17 +4,26 @@
 //   POST /v/ticket              Bearer VERIFY_TOKEN, body { room, participant } → one-time ticket
 //   GET  /v/rooms/<room>/ws     WebSocket upgrade; the ticket travels in Sec-WebSocket-Protocol
 //   POST /v/rooms/<room>/close  Bearer VERIFY_TOKEN → closeRoom (cleanup, RUNBOOK R7)
+//   POST /v/probes/<name>/arm     Bearer VERIFY_TOKEN, body { delayMs, failTimes } (I1-6)
+//   POST /v/probes/<name>/status  Bearer VERIFY_TOKEN → runs of the AlarmProbe alarm
+//   POST /v/probes/<name>/reset   Bearer VERIFY_TOKEN → cancel the alarm, forget runs
+//
+// The room-name prefix selects the class (room.ts `bindingOf`): `vrf-i30-`, `vrf-i90-`,
+// `vrf-probe-` (AlarmProbe; its WebSocket uses the same ticket route), else VerifySessionRoom.
 //
 // The ticket is not sent in the URL: Cloudflare's own invocation logs record request URLs.
 
 import { closeRoom, connectToRoom, createRoom } from "../../src/index.js";
 import type { VerifyEnv } from "./env.js";
 import { log } from "./log.js";
+import { bindingOf } from "./room.js";
 
 export { VerifyControl } from "./control.js";
-export { VerifySessionRoom } from "./room.js";
+export { AlarmProbe } from "./probe.js";
+export { VerifyIdle30Room, VerifyIdle90Room, VerifySessionRoom } from "./room.js";
 
 export const ROOM_NAME_PATTERN = /^vrf-[a-z0-9-]{1,40}$/;
+export const PROBE_NAME_PATTERN = /^vrf-probe-[a-z0-9-]{1,30}$/;
 export const PARTICIPANT_PATTERN = /^p[a-z0-9-]{1,31}$/;
 /** Subprotocol the client must offer and the server selects. */
 export const VERIFY_PROTOCOL = "dk-verify.v1";
@@ -106,9 +115,12 @@ async function issueTicket(request: Request, env: VerifyEnv, token: string): Pro
   const issued = await control.issue(await ticketHash(ticket), room, participant);
   if (!issued.ok) return refuse(429, issued.reason === "rate-limited" ? "RATE_LIMITED" : "QUOTA");
 
-  const created = await createRoom(env.VERIFY_ROOM, room);
-  if (!created.ok && created.error.code !== "ROOM_ALREADY_EXISTS") {
-    return refuse(409, created.error.code);
+  const binding = bindingOf(room);
+  if (binding !== "VERIFY_PROBE") {
+    const created = await createRoom(env[binding], room);
+    if (!created.ok && created.error.code !== "ROOM_ALREADY_EXISTS") {
+      return refuse(409, created.error.code);
+    }
   }
   return json(200, {
     expiresAt: issued.expiresAt,
@@ -147,10 +159,14 @@ async function connect(request: Request, env: VerifyEnv, room: string): Promise<
   headers.delete("Authorization");
   const url = new URL(request.url);
   const forwarded = new Request(`${url.origin}${url.pathname}`, { method: "GET", headers });
-  const response = await connectToRoom(env.VERIFY_ROOM, room, forwarded, {
-    id: redeemed.participantId,
-    data: null,
-  });
+  const binding = bindingOf(room);
+  const response =
+    binding === "VERIFY_PROBE"
+      ? await env.VERIFY_PROBE.getByName(room).fetch(forwarded)
+      : await connectToRoom(env[binding], room, forwarded, {
+          id: redeemed.participantId,
+          data: null,
+        });
   if (response.status !== 101 || response.webSocket === null) return response;
   return new Response(null, {
     status: 101,
@@ -166,8 +182,43 @@ async function cleanup(
   room: string,
 ): Promise<Response> {
   if (!(await authorized(request, token))) return refuse(401, "UNAUTHORIZED");
-  const result = await closeRoom(env.VERIFY_ROOM, room, "verify-cleanup");
+  const binding = bindingOf(room);
+  if (binding === "VERIFY_PROBE") {
+    await env.VERIFY_PROBE.getByName(room).reset();
+    return json(200, { ok: true });
+  }
+  const result = await closeRoom(env[binding], room, "verify-cleanup");
   return json(result.ok ? 200 : 404, result);
+}
+
+async function probe(
+  request: Request,
+  env: VerifyEnv,
+  token: string,
+  name: string,
+  action: string,
+): Promise<Response> {
+  if (!(await authorized(request, token))) return refuse(401, "UNAUTHORIZED");
+  const stub = env.VERIFY_PROBE.getByName(name);
+  if (action === "status") return json(200, await stub.status());
+  if (action === "reset") {
+    await stub.reset();
+    return json(200, { ok: true });
+  }
+  const text = await readSmallBody(request);
+  if (text === null) return refuse(413, "BODY_TOO_LARGE");
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return refuse(400, "INVALID_JSON");
+  }
+  const { delayMs, failTimes } = (body ?? {}) as { delayMs?: unknown; failTimes?: unknown };
+  if (typeof delayMs !== "number" || typeof failTimes !== "number") {
+    return refuse(400, "INVALID_PROBE");
+  }
+  const armed = await stub.arm(delayMs, failTimes);
+  return armed.ok ? json(200, armed) : refuse(400, "INVALID_PROBE");
 }
 
 async function route(request: Request, env: VerifyEnv): Promise<Response> {
@@ -181,6 +232,13 @@ async function route(request: Request, env: VerifyEnv): Promise<Response> {
   const { pathname } = new URL(request.url);
   if (pathname === "/v/ticket") {
     return request.method === "POST" ? issueTicket(request, env, token) : refuse(405, "METHOD");
+  }
+  const probeMatch = /^\/v\/probes\/([^/]+)\/(arm|status|reset)$/.exec(pathname);
+  if (probeMatch !== null) {
+    const name = probeMatch[1] ?? "";
+    if (!PROBE_NAME_PATTERN.test(name)) return refuse(400, "INVALID_PROBE");
+    if (request.method !== "POST") return refuse(405, "METHOD");
+    return probe(request, env, token, name, probeMatch[2] ?? "");
   }
   const match = /^\/v\/rooms\/([^/]+)\/(ws|close)$/.exec(pathname);
   if (match === null) return refuse(404, "NOT_FOUND");

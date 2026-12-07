@@ -69,16 +69,17 @@
 
 ### 2.0 구현 현황 (2026-12-07)
 
-첫 staging 배포(G1, RUNBOOK R2)에 필요한 최소 범위만 구현했다. **배포한 적은 없다.**
+G1(첫 배포)과 G2(V-I1, V-I2)에 필요한 Worker 쪽 구성 요소를 구현했다. **배포한 적은 없다.** 항목별 로컬 증거와 실환경 상태는 [CLOUDFLARE_VERIFICATION_STATUS.md](CLOUDFLARE_VERIFICATION_STATUS.md)에 있다.
 
-| 구성 요소                                                                                     | 상태                                                        |
-| --------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| `VerifySessionRoom`, `VerifyControl`, `POST /v/ticket`, WS 연결, `POST /v/rooms/<room>/close` | 구현, 로컬 테스트 14개 통과 (`verify/test/verify.test.ts`)  |
-| `probe:whoami`, `probe:broadcast`, JSON 로그                                                  | 구현, 로컬 검증                                             |
-| smoke test `verify/scripts/smoke.ts`                                                          | 구현. 실제 Worker에 실행한 적 없음                          |
-| `VerifyIdle30Room`, `VerifyIdle90Room`, `AlarmProbe`                                          | **미구현**                                                  |
-| 러너 `verify/runner.mjs`, 집계 `verify/report.mjs`, 모바일 ticket 중계                        | **미구현**                                                  |
-| 동시에 열린 room 20개 제한                                                                    | **미구현** (하루 생성 500개, ticket 분당 120개 제한은 구현) |
+| 구성 요소                                                                                     | 상태                                                                         |
+| --------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `VerifySessionRoom`, `VerifyControl`, `POST /v/ticket`, WS 연결, `POST /v/rooms/<room>/close` | 구현, 로컬 테스트 통과 (`verify/test/verify.test.ts`)                        |
+| `VerifyIdle30Room`, `VerifyIdle90Room` (room 이름 접두사 `vrf-i30-`, `vrf-i90-`로 선택)       | 구현, 로컬 테스트 통과 (`verify/test/harness.test.ts`)                       |
+| `AlarmProbe` (접두사 `vrf-probe-`, `POST /v/probes/<name>/arm·status·reset`, ticket WS)       | 구현, 로컬 테스트 통과 (`verify/test/harness.test.ts`). 플랫폼 재시도 미관찰 |
+| `probe:whoami`, `probe:broadcast`, JSON 로그                                                  | 구현, 로컬 검증                                                              |
+| smoke test `verify/scripts/smoke.ts`                                                          | 구현. 실제 Worker에 실행한 적 없음                                           |
+| 러너 `verify/runner.mjs`, 집계 `verify/report.mjs`, 모바일 ticket 중계                        | **미구현**                                                                   |
+| 동시에 열린 room 20개 제한                                                                    | **미구현** (하루 생성 500개, ticket 분당 120개 제한은 구현)                  |
 
 이 장의 나머지 설계는 전체 검증(G2–G4)을 위한 계획이다.
 
