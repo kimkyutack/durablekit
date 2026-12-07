@@ -15,7 +15,7 @@
 작성 시점 확인 방법(2026-12-07):
 
 - `git ls-remote origin refs/heads/main` → `cb8b4d9cb7e510b40404534717e574a0af49fb20`
-- GitHub API `repos/kimkyutack/durablekit` → `"visibility": "public"`, `"default_branch": "main"`, `"license": null`
+- GitHub API `repos/kimkyutack/durablekit` → `"visibility": "public"`, `"default_branch": "main"`, `"license": null` (같은 날 이후 Apache-2.0 `LICENSE`를 추가함)
 - `git log origin/main..HEAD` → 커밋 3개
 
 ## 2. 위치별 내용
@@ -78,4 +78,3 @@ cd durablekit && npm ci && npm test
 - 부하·지연·비용 측정치
 - 사용자, 다운로드, 운영 기록, 외부 도입 사례
 - B1·B2에 대한 GitHub CI 실행 기록
-- 라이선스

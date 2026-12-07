@@ -2,7 +2,7 @@
 
 TypeScript toolkit for real-time multiplayer applications on **Cloudflare Workers** and **SQLite-backed Durable Objects**.
 
-> **Status: pre-alpha. Phase 4 (production guardrails) is in progress.** The features below are verified locally only, under workerd and SQLite with `@cloudflare/vitest-plugin`. **Nothing has been verified on real Cloudflare yet**, including hibernation, alarms, close-event timing and behaviour during deploys. The API is experimental, the package is not published, and **the repository has no license yet** (see [License](#license)). Do not use it in production.
+> **Status: pre-alpha. Phase 4 (production guardrails) is in progress.** The features below are verified locally only, under workerd and SQLite with `@cloudflare/vitest-plugin`. **Nothing has been verified on real Cloudflare yet**, including hibernation, alarms, close-event timing and behaviour during deploys. The API is experimental and the package is not published. Do not use it in production. DurableKit is licensed under [Apache-2.0](#license).
 
 ## What exists today
 
@@ -20,7 +20,7 @@ Each room runs on one Durable Object. These features are implemented and covered
 - Verification on real Cloudflare. A staging verification Worker and plan exist in [`verify/`](verify/) and [docs/CLOUDFLARE_VERIFICATION_PLAN.md](docs/CLOUDFLARE_VERIFICATION_PLAN.md); it has not been deployed.
 - Load, latency and cost measurements.
 - Origin policy hook, structured observability, cleanup of closed rooms.
-- A multi-client testing toolkit, examples, a license and an npm release.
+- A multi-client testing toolkit, examples and an npm release.
 
 See [docs/PHASE_4_PLAN.md](docs/PHASE_4_PLAN.md) and [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
 
@@ -55,4 +55,13 @@ All tests run inside workerd with SQLite-backed Durable Objects. Passing them do
 
 ## License
 
-**None yet.** There is no `LICENSE` file, so no open-source license grants you rights to use, copy, modify or redistribute this code. A license will be chosen and added before the first release; see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#open-decisions).
+DurableKit's own code and documentation are licensed under the [Apache License, Version 2.0](LICENSE) (SPDX: `Apache-2.0`). The official text is at <https://www.apache.org/licenses/LICENSE-2.0>.
+
+In short, and without replacing the license text:
+
+- You may use, modify and redistribute DurableKit, including for commercial purposes.
+- When you redistribute it, include a copy of the license, keep the copyright, patent, trademark and attribution notices, and mark files you changed.
+- Each contributor grants a patent license for their contributions. That patent license ends for anyone who files a patent lawsuit claiming that DurableKit, or a contribution to it, infringes a patent.
+- The license grants no trademark rights, and the software is provided "AS IS", without warranties.
+
+Third-party dependencies (for example Wrangler, Miniflare and the Cloudflare Workers types) are not covered by this license; each is distributed under its own license.

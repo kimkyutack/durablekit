@@ -3,6 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "TypeScript toolkit for real-time multiplayer applications on Cloudflare Workers and SQLite-backed Durable Objects.",
+  "license": "Apache-2.0",
   "keywords": [
     "cloudflare",
     "workers",

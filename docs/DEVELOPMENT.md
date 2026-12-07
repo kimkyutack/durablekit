@@ -69,6 +69,6 @@ The maintainer must approve these first: `wrangler deploy`, `npm publish`, tags 
 
 ## Open decisions
 
-- **License.** `README-FIRST.md` proposes MIT. The owner needs to confirm the copyright holder before a `LICENSE` file and the `license` field are added.
+- **License (decided 2026-12-07).** Apache-2.0: see `LICENSE` and the `license` field in `package.json`. The copyright holder is KimKyu Tack. The MIT proposal in `README-FIRST.md` was not adopted.
 - **npm package name.** The unscoped name `durablekit` was unclaimed on 2026-12-01. Claiming it means publishing, which needs approval.
 - **Durable Object declaration syntax** (`exports` vs `migrations`). See ADR-0008; Phase 1 decides it.
