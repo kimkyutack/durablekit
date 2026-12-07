@@ -149,7 +149,11 @@ Client ──HTTP/WS──▶ Worker (앱 코드: 인증, 라우팅)
 | B2: 검증 Worker           | `npx vitest run --config verify/scripts/vitest.config.ts` | 14 / 14 passed        | B2 공개 후 가능 |
 
 - 실행 로그의 `spike: deliberate failure inside webSocketMessage`는 테스트가 일부러 일으킨 예외다.
-- CI(`.github/workflows/ci.yml`, 공개 `main`에 있음): format, lint, typecheck, build, pack:check, Node 22 / 24 / 26 테스트. B1·B2에 대한 CI 실행 기록은 없다. `verify/`는 CI 대상이 아니다.
+- CI(`.github/workflows/ci.yml`): commit `79cd029` 기준 GitHub Actions **성공** ([실행 기록](https://github.com/kimkyutack/durablekit/actions/runs/47732739239)).
+  - format, lint, typecheck, build, pack 작업 성공
+  - Node 22 / 24 / 26 테스트 작업(`npm test`) 모두 성공
+  - CI 로그에서 테스트 개수(493개)를 직접 확인하지는 않았다. 위 표의 493개는 2026-12-07 로컬 실행 결과다.
+  - `verify/` 테스트는 CI 대상이 아니다. verify 14개는 로컬 결과만 있다.
 - 개발 도구 취약점: `ws` GHSA-37g9-w4hg-h9qr가 miniflare를 통해 들어온다. 개발·테스트 도구에만 해당하고 배포 패키지에는 포함되지 않는다. 상류 수정을 기다리는 중이며, 오늘 다시 확인하지 않았다([PHASE_4_PLAN.md](PHASE_4_PLAN.md) C2/C3, B1).
 
 ## 12. 미완료 항목
@@ -157,7 +161,7 @@ Client ──HTTP/WS──▶ Worker (앱 코드: 인증, 라우팅)
 | 항목                                         | 상태                                                     |
 | -------------------------------------------- | -------------------------------------------------------- |
 | Cloudflare 실환경 검증                       | 검증 Worker는 로컬 검증까지 완료, 배포하지 않음 [미완료] |
-| 공개 후 GitHub CI 실행 결과                  | 아직 없음 [미완료]                                       |
+| `verify/` 테스트의 CI 실행                   | CI에 포함되지 않음 [미완료]                              |
 | Origin 정책 훅, 구조화된 관측(메트릭·이벤트) | [미완료]                                                 |
 | 닫힌 방·원장 정리(저장소 증가 대응)          | [미완료]                                                 |
 | heartbeat auto-response 최적화(Slice 4.2c)   | [미완료], 실환경 검증 선행 필요                          |

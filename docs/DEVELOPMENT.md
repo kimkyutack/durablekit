@@ -67,8 +67,11 @@ The workflow token is read-only and the workflow uses no secrets, so fork pull r
 
 The maintainer must approve these first: `wrangler deploy`, `npm publish`, tags and releases, pushes to shared branches, license changes, and anything that uses secrets. `package.json` has `"private": true` so that an accidental publish fails.
 
-## Open decisions
+## Decided
 
 - **License (decided 2026-12-07).** Apache-2.0: see `LICENSE` and the `license` field in `package.json`. The copyright holder is KimKyu Tack. The MIT proposal in `README-FIRST.md` was not adopted.
+
+## Open decisions
+
 - **npm package name.** The unscoped name `durablekit` was unclaimed on 2026-12-01. Claiming it means publishing, which needs approval.
 - **Durable Object declaration syntax** (`exports` vs `migrations`). See ADR-0008; Phase 1 decides it.

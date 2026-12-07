@@ -28,4 +28,6 @@
 - 저장소: SQLite-backed Durable Objects
 - WebSocket: Hibernation API를 기본 경로로 채택
 - 초기 배포: 사용자의 Cloudflare 계정에 직접 배포하지 않고 로컬/preview 검증부터 수행
-- 라이선스: MIT 초안. 실제 파일 생성 전 프로젝트 소유권 및 모든 코드/의존성 라이선스 검토
+- 라이선스: **Apache License 2.0 (SPDX: `Apache-2.0`)로 확정, 2026-12-07 적용.** 저작권자는 KimKyu Tack이다. 전문은 루트 [LICENSE](LICENSE), 안내는 [README의 License 절](README.md#license)을 따른다.
+  - 초기 검토 단계에서는 MIT를 초안으로 제안했으나(문구: "MIT 초안. 실제 파일 생성 전 프로젝트 소유권 및 모든 코드/의존성 라이선스 검토"), 이 제안은 최종 채택되지 않았다. 현재 적용 라이선스는 MIT가 아니다.
+  - 외부 의존성은 각자의 라이선스를 따른다. 의존성 라이선스 검토는 릴리스 준비 단계(IMPLEMENTATION_PLAN Phase 6)에서 수행한다.

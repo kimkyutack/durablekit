@@ -46,6 +46,22 @@
 
 같은 날 로컬에서 함께 확인한 항목(B2): `npm run format:check`, `lint`, `typecheck`, `build`, verify용 `tsc`와 `eslint verify` 통과. `wrangler deploy --dry-run`(verify) 통과, 170.67 KiB / gzip 43.22 KiB (최종 재확인), 번들에 테스트 토큰 없음. 실제 배포는 하지 않았다.
 
+### GitHub Actions CI (공개 후 추가 증거)
+
+위 표는 공개 전 로컬 기록이다. 그 뒤 공개된 `main`에서 GitHub Actions가 실행되었다.
+
+| 항목      | 값                                                                                                    |
+| --------- | ----------------------------------------------------------------------------------------------------- |
+| commit    | `79cd029` (2026-12-07, Apache-2.0 적용 커밋)                                                          |
+| 실행      | [CI run 47732739239](https://github.com/kimkyutack/durablekit/actions/runs/47732739239), event `push` |
+| 결과      | **success**                                                                                           |
+| 품질 작업 | `npm ci`, `format:check`, `lint`, `typecheck`, `build`, `pack:check` 모두 success                     |
+| 테스트    | Test (Node 22), Test (Node 24), Test (Node 26): `npm ci`, `npm test` 모두 success                     |
+
+- 출처 구분: Node 22 / 24 / 26 테스트 성공은 GitHub Actions 작업 결과(공개 API로 확인)다. 테스트 개수 493개는 CI 로그에서 확인한 값이 아니라 위 표의 2026-12-07 로컬 실행 결과다. CI 로그 원문은 로그인이 필요해 확인하지 않았다.
+- 직전 커밋 `b26e23e`의 CI도 success였다.
+- `verify/` 테스트(14개)는 CI 대상이 아니다.
+
 ### 심사자가 재현하는 방법 (A)
 
 ```bash
@@ -77,4 +93,4 @@ cd durablekit && npm ci && npm test
 - Cloudflare 실환경 결과(배포, 실제 hibernation, alarm, 배포 중 연결 유지)
 - 부하·지연·비용 측정치
 - 사용자, 다운로드, 운영 기록, 외부 도입 사례
-- B1·B2에 대한 GitHub CI 실행 기록
+- B1·B2에 대한 GitHub CI 실행 기록 (작성 시점 기준. 공개 후 `79cd029`에서 CI가 성공했다: §3 "GitHub Actions CI")
