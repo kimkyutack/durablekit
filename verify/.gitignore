@@ -1,0 +1,3 @@
+# Collected `wrangler tail` output and runner records (RUNBOOK R2); never commit.
+logs/
+runs/

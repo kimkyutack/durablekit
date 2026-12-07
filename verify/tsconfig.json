@@ -1,0 +1,9 @@
+{
+  // Type-checks the verification Worker and its workerd tests (`tsc -p verify/tsconfig.json`).
+  // Node-side tooling (vitest config, smoke script) lives in verify/scripts/ with its own tsconfig.
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "types": ["@cloudflare/workers-types", "@cloudflare/vitest-plugin/types"]
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts"]
+}

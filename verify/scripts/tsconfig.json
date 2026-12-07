@@ -1,0 +1,8 @@
+{
+  // Node-side tooling of the verification Worker (`tsc -p verify/scripts/tsconfig.json`).
+  "extends": "../../tsconfig.node.json",
+  "compilerOptions": {
+    "allowImportingTsExtensions": true
+  },
+  "include": ["*.ts"]
+}

@@ -1,0 +1,32 @@
+{
+  // DurableKit Cloudflare verification Worker (staging only).
+  // See docs/CLOUDFLARE_VERIFICATION_PLAN.md. Never attach a route or a production domain.
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "durablekit-verify-staging",
+  "main": "src/index.ts",
+  // Must not be newer than the installed workerd build (same date as spike/ and tests/).
+  "compatibility_date": "2026-11-27",
+  // Reachable only on <name>.<subdomain>.workers.dev; authentication is enforced in code
+  // (and can be fronted by Cloudflare Access). Version (preview) URLs stay off.
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  "vars": {
+    // Kill switch: any value other than "1" makes every route answer 503. Changing it
+    // takes effect only after a redeploy (RUNBOOK R6).
+    "VERIFY_ENABLED": "1",
+    "VERIFY_VERSION": "v1",
+  },
+  // VERIFY_TOKEN is a secret (`wrangler secret put VERIFY_TOKEN`); never put it here.
+  "durable_objects": {
+    "bindings": [
+      { "name": "VERIFY_ROOM", "class_name": "VerifySessionRoom" },
+      { "name": "VERIFY_CONTROL", "class_name": "VerifyControl" },
+    ],
+  },
+  // Declarative SQLite-backed Durable Object classes (mutually exclusive with `migrations`).
+  "exports": {
+    "VerifySessionRoom": { "type": "durable-object", "storage": "sqlite" },
+    "VerifyControl": { "type": "durable-object", "storage": "sqlite" },
+  },
+}
