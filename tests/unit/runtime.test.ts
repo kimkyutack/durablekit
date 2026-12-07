@@ -40,6 +40,9 @@ describe("package entry points", () => {
         "CLOSE_CODES",
         "DEFAULT_MAX_MESSAGE_BYTES",
         "DEFAULT_MAX_PARTICIPANTS",
+        // Slice 4.1 rateLimit defaults (docs/SLICE_4_1_DESIGN.md §9).
+        "DEFAULT_MESSAGE_BURST",
+        "DEFAULT_MESSAGES_PER_SECOND",
         "DEFAULT_REQUEST_ID_RETENTION_MS",
         "ERROR_CODES",
         "MAX_PAYLOAD_DEPTH",

@@ -52,6 +52,7 @@ describe("error codes", () => {
         "INVALID_REQUEST",
         "RATE_LIMITED",
         "REQUEST_RESULT_UNAVAILABLE",
+        "REQUEST_TIMEOUT",
         "RESUME_REJECTED",
         "ROOM_ALREADY_EXISTS",
         "ROOM_CLOSED",

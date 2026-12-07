@@ -97,11 +97,66 @@ It is not recorded in the idempotency ledger. If storage fails, the client gets 
 
 `payload` may nest objects and arrays at most **64** levels deep (`MAX_PAYLOAD_DEPTH`). Deeper payloads get `INVALID_MESSAGE`.
 
-Unknown extra fields are ignored, so later minor additions stay compatible with v1 servers. The whole frame must not exceed the room's `maxMessageBytes` (default 16 KiB, measured in UTF-8 bytes). Larger frames close the socket with **1009**. Binary frames are rejected with `INVALID_MESSAGE`.
+Unknown extra fields are ignored, so later minor additions stay compatible with v1 servers. The whole frame must not exceed the room's `maxMessageBytes` (default 16 KiB, measured in UTF-8 bytes; binary frames by byte length). Larger frames close the socket with **1009**. Binary frames within the limit are rejected with `INVALID_MESSAGE`.
+
+A frame may contain at most **16 400** JSON values (every occurrence in the text, duplicate keys included, the root object and the envelope fields counted; Slice 4.1). Above that it gets `INVALID_MESSAGE` without `details.reason`; when the frame is large enough to be scanned before parsing (at least 32 801 bytes, so only in rooms with `maxMessageBytes` above that) the response has `id: null`. With the default 16 KiB limit no envelope-valid frame can reach it. The rejection is not retryable as is: split the data or send bulk data as a string.
+
+## Rate limits and queue budgets (Slice 4.1)
+
+Every frame of an admitted connection takes one token from a per-participant bucket (default **20/s, burst 40**, configurable with `defineRoom({ rateLimit })`; there is no switch to disable it). `dk:sync` also takes a token from its own bucket, and an eligible `dk:leave` gets its token back.
+
+| `details.reason`       | When                                                                                           | Counts as a violation | Retry                                                                                                                      |
+| ---------------------- | ---------------------------------------------------------------------------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `message-rate-limited` | No ingress token left. Carries `retryAfterMs`. The frame was **not executed** and not recorded | yes                   | After `retryAfterMs`, with the same id and the same payload                                                                |
+| `queue-full`           | The participant already has 32 outstanding frames (or their admission budget is used)          | no                    | After some outstanding responses arrive                                                                                    |
+| `room-overloaded`      | The room's queue budgets are full                                                              | no                    | Jittered back-off (≥ 250 ms suggested)                                                                                     |
+| `handshake-backlog`    | More than 4 frames (or too large ones) were sent before `dk:welcome`; the socket closes 4429   | —                     | Reconnect; send nothing before `dk:welcome`; nothing sent on that socket ran                                               |
+| `rate-limit-exceeded`  | Sustained violations; sent with `id: null` right before close **4429**                         | —                     | Back off ≥ 10 s, reconnect, resend unanswered idempotent requests with the same id; do not auto-resend `idempotent: false` |
+
+- These rejections are answered on arrival and can overtake responses still queued on the connection. Match responses by `id`.
+- When out of tokens, a frame of at most 4 KiB is read for its `id`; a larger, binary or unparsable one is answered with **`id: null`**. An `id: null` response cannot be matched to a request: resend an unanswered request with the same id after its timeout (safe for idempotent types only).
+- Escalation: each `message-rate-limited` adds 1 to a counter that halves every 5 s. Above `max(16, 2 × burst)` (80 by default) the connection gets `rate-limit-exceeded` and close 4429. `queue-full` and `room-overloaded` never count. There is no ban: reconnecting is allowed.
+- After that decision, frames on the closed connection are **not processed, not answered and not recorded**. A request that was already running may have committed.
+- Limiter state is in memory: hibernation, eviction or a restart refills the bucket and resets the counter.
+- A rejected copy leaves no ledger trace: resending the same id runs it once; changing the payload of an unrecorded id does not produce `IDEMPOTENCY_CONFLICT`.
+- `details.reason` strings are protocol contract for `v: 1`; treat an unknown reason as a generic `RATE_LIMITED` and back off.
+
+## Validate deadline (Slice 4.2)
+
+A message type's asynchronous `validate` step has a deadline, `validateTimeoutMs` (default **10 000 ms**, 100 – 60 000, no switch to disable it). When it passes before `validate` settles:
+
+- The request is answered `REQUEST_TIMEOUT` with `details: { reason: "validate-timeout" }`. Nothing was applied and nothing is recorded, so resending the **same id** runs the request again (the handler still runs at most once per id).
+- The connection's next request starts immediately. Its `validate` may run while the timed-out one is still running.
+- The timed-out `validate` is not cancelled; its later result is ignored. Until it settles it still counts against the limits below. `validate` must therefore be free of side effects that cannot be repeated.
+
+Outstanding validates (running, or timed out but not yet settled) are limited. The refusals are answered before `validate` runs, are not violations and are not recorded:
+
+| `details.reason`  | When                                                                                                                                                                                                                                                                                                   |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `queue-full`      | The participant already has 8 outstanding validates. Reconnecting does not reset this.                                                                                                                                                                                                                 |
+| `room-overloaded` | The room's validates already hold a quarter of the queue pool this frame was admitted to (256 frames or a quarter of its budget; one validate is always allowed while none holds that pool), or the state versions / participant lists that outstanding validates still read exceed their size budget. |
+
+Retry after some responses arrive (`queue-full`) or with a jittered back-off (`room-overloaded`). See [DECISIONS.md › ADR-0026](DECISIONS.md).
+
+## Heartbeat and idle timeout (Slice 4.2b)
+
+Experimental, opt-in per room with `idleTimeoutMs` (default `0` = off; otherwise an integer from **30 000** to **3 600 000** ms). It requires `reconnectGraceMs > 0` (`defineRoom` throws a `TypeError` otherwise): an idle close only **disconnects**; the seat stays for the grace period and the participant resumes with its token. Verified only in local workerd tests, not on Cloudflare.
+
+**Heartbeat.** An admitted client may send exactly this text (no whitespace, no `id`, no `payload`):
+
+```json
+{ "v": 1, "type": "dk:ping" }
+```
+
+The server answers exactly `{"v":1,"type":"dk:pong"}`. The heartbeat takes an ingress token like any frame, is never queued, changes no state, runs no hook and is not recorded. It is answered in every room, whether or not the idle timeout is on. Any other `dk:ping` frame (with an `id`, a `payload`, or different spacing or key order) and any client `dk:pong` get `INVALID_MESSAGE` with `details.reason: "heartbeat-not-canonical"` (a `dk:ping` without `id` fails the general frame check instead, also `INVALID_MESSAGE`). On a pending socket (before `dk:welcome`) the heartbeat is not a `dk:hello` and closes the socket 1008. The SDK handles the heartbeat itself; Cloudflare's WebSocket auto-response is not used.
+
+**What counts as activity.** Only frames that passed authentication, protocol validation, the ingress limits and admission: an admitted application request, an admitted `dk:sync`, and the exact heartbeat. Malformed, oversize, rate-limited, refused (`queue-full`, `room-overloaded`) and non-canonical frames, frames on a pending socket and frames on a connection being closed with 4429 do **not** count.
+
+**Timeout.** With `W = idleTimeoutMs / 4`, a connection whose last counted frame is older than `idleTimeoutMs + W` is closed with **4408 `IDLE_TIMEOUT`** (the `W` margin absorbs the throttled bookkeeping, so the close comes between `idleTimeoutMs` and `idleTimeoutMs + W` after the last activity, plus alarm delay). The participant goes through the normal disconnect: `onDisconnect` with `cause: "idle"`, then the grace period. Send a heartbeat (or any request) more often than every `idleTimeoutMs / 2` to stay connected. Connections that existed before the option was turned on, or whose bookkeeping was lost, get a fresh full period; they are never closed on the first check.
 
 ## Server → client: response
 
-Every request gets exactly one response with the same `id`, unless the connection closes first, for example because the room closed.
+Every request the server accepts gets exactly one response attempt with the same `id`, even after unexpected errors. Delivery is not guaranteed if the connection closes first, for example because the room closed. Frames that arrive after the server decided to close the connection with 4429, or that were queued before `dk:welcome` on a handshake that failed, are not processed, not answered and not recorded.
 
 ```json
 {
@@ -244,30 +299,31 @@ Client rules:
 
 ## Ordering and delivery
 
-- Messages from **one connection** are processed in the order they were received, even when an earlier message has a slower asynchronous `validate`.
+- Messages from **one connection** are processed in the order they were received, even when an earlier message has a slower asynchronous `validate`. Since Slice 4.2 a `validate` that passes `validateTimeoutMs` is answered `REQUEST_TIMEOUT` and the next message starts; commits and responses of one connection stay in arrival order, but the next message's `validate` may overlap the timed-out one.
 - Messages from different connections are processed concurrently. Every state transition still runs atomically on the latest state (ADR-0014).
 - For a successful request, the sender receives its **response first**, then (in sync rooms) its `dk:state` or `dk:sync-error`, then any events the handler queued. Other participants receive their sync-status frame, then the events. Nothing a failed handler queued is ever sent.
-- Requests rejected **on arrival** are answered immediately, without waiting for earlier requests still queued on the same connection: envelope errors (`INVALID_MESSAGE`, `UNSUPPORTED_PROTOCOL_VERSION`) and a rate-limited `dk:sync`. Match responses by `id`.
+- Requests rejected **on arrival** are answered immediately, without waiting for earlier requests still queued on the same connection: envelope errors (`INVALID_MESSAGE`, `UNSUPPORTED_PROTOCOL_VERSION`), a rate-limited `dk:sync`, and the Slice 4.1 rejections (`message-rate-limited`, `queue-full`, `room-overloaded`). Match responses by `id`.
 - Delivery is best-effort over one live connection, and events are not replayed after a disconnect. Do not assume exactly-once delivery. Retry a request with the **same id**: within the retention window the server applies it at most once and replays the stored response (see [Idempotency](#idempotency)).
 
 ## Close codes
 
-| Code | Meaning                                                                                                                     |
-| ---- | --------------------------------------------------------------------------------------------------------------------------- |
-| 1000 | Normal close, initiated by either side (also after `dk:leave`). The server always completes the close handshake.            |
-| 1008 | Handshake violation in grace rooms: reason `HANDSHAKE_REQUIRED` or `HANDSHAKE_TIMEOUT` (not error codes).                   |
-| 1009 | Frame larger than `maxMessageBytes`.                                                                                        |
-| 1011 | Server-side connection metadata was missing or invalid.                                                                     |
-| 4001 | `SESSION_REPLACED`: the same participant connected again; this older connection was replaced.                               |
-| 4400 | `INVALID_REQUEST`, or an application-defined error code that rejected the join (the reason carries the code).               |
-| 4401 | `UNAUTHORIZED`: no participant identity (the Worker did not use `connectToRoom`); or `RESUME_REJECTED` (reason says which). |
-| 4403 | `FORBIDDEN`: the join was rejected by `onJoin`.                                                                             |
-| 4404 | `ROOM_NOT_FOUND`                                                                                                            |
-| 4409 | `ROOM_FULL`                                                                                                                 |
-| 4410 | `ROOM_CLOSED`: the room was closed (also sent to every connected socket when it closes).                                    |
-| 4429 | `RATE_LIMITED`: too many sockets waiting for `dk:hello` (`handshake-pending-limit`); otherwise a response.                  |
-| 4500 | `INTERNAL_ERROR`                                                                                                            |
-| 4503 | `STORAGE_UNAVAILABLE`                                                                                                       |
+| Code | Meaning                                                                                                                          |
+| ---- | -------------------------------------------------------------------------------------------------------------------------------- |
+| 1000 | Normal close, initiated by either side (also after `dk:leave`). The server always completes the close handshake.                 |
+| 1008 | Handshake violation in grace rooms: reason `HANDSHAKE_REQUIRED` or `HANDSHAKE_TIMEOUT` (not error codes).                        |
+| 1009 | Frame larger than `maxMessageBytes`.                                                                                             |
+| 1011 | Server-side connection metadata was missing or invalid.                                                                          |
+| 4001 | `SESSION_REPLACED`: the same participant connected again; this older connection was replaced.                                    |
+| 4400 | `INVALID_REQUEST`, or an application-defined error code that rejected the join (the reason carries the code).                    |
+| 4401 | `UNAUTHORIZED`: no participant identity (the Worker did not use `connectToRoom`); or `RESUME_REJECTED` (reason says which).      |
+| 4403 | `FORBIDDEN`: the join was rejected by `onJoin`.                                                                                  |
+| 4404 | `ROOM_NOT_FOUND`                                                                                                                 |
+| 4409 | `ROOM_FULL`                                                                                                                      |
+| 4410 | `ROOM_CLOSED`: the room was closed (also sent to every connected socket when it closes).                                         |
+| 4408 | `IDLE_TIMEOUT` (Slice 4.2b): no counted activity for longer than `idleTimeoutMs` (+ `W`); the seat is kept for the grace period. |
+| 4429 | `RATE_LIMITED`: `handshake-pending-limit`, `handshake-backlog` or `rate-limit-exceeded` (the preceding error frame's reason).    |
+| 4500 | `INTERNAL_ERROR`                                                                                                                 |
+| 4503 | `STORAGE_UNAVAILABLE`                                                                                                            |
 
 The close **reason** is the error code string, for example `ROOM_FULL` (1008 carries a handshake reason instead). Codes 4400–4599 are `4000 + HTTP status`.
 

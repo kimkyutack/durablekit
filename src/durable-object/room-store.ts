@@ -206,10 +206,25 @@ export function openRoomStore(storage: DurableObjectStorage): StoreOpenResult {
   return { ok: true, store: new RoomStore(storage) };
 }
 
+let nextStoreSerial = 0;
+
 /** Thin synchronous wrapper over the SDK tables. Every value is bound as a parameter. */
 export class RoomStore {
   readonly #storage: DurableObjectStorage;
   readonly #sql: SqlStorage;
+  /**
+   * Bumped by every statement that may write `_dk_participants` (also inside a transaction
+   * that later rolls back, which only costs a fresh snapshot). Memory only; together with
+   * {@link serial} it names one participant-list content within this instance (Slice 4.2
+   * §4.8.13).
+   */
+  #participantsRevision = 0;
+  /** Distinguishes store objects of one instance, so revisions of two stores never collide. */
+  readonly serial = nextStoreSerial++;
+
+  get participantsRevision(): number {
+    return this.#participantsRevision;
+  }
 
   constructor(storage: DurableObjectStorage) {
     this.#storage = storage;
@@ -276,6 +291,7 @@ export class RoomStore {
       closedAt,
       reason,
     );
+    this.#participantsRevision += 1;
     this.#sql.exec(`DELETE FROM _dk_participants`);
   }
 
@@ -320,6 +336,7 @@ export class RoomStore {
     readonly dataJson: string;
     readonly tokenHash: Uint8Array | null;
   }): void {
+    this.#participantsRevision += 1;
     this.#sql.exec(
       `INSERT INTO _dk_participants
          (participant_id, connection_id, joined_at, data, status, disconnected_at, expires_at, resume_token_hash)
@@ -345,6 +362,7 @@ export class RoomStore {
     now: number,
     expiresAt: number,
   ): boolean {
+    this.#participantsRevision += 1;
     return (
       this.#sql.exec(
         `UPDATE _dk_participants SET status = 'disconnected', disconnected_at = ?, expires_at = ?
@@ -359,6 +377,7 @@ export class RoomStore {
 
   /** Removes a disconnected participant whose grace period ended (D23). */
   expireParticipant(participantId: string, now: number): boolean {
+    this.#participantsRevision += 1;
     return (
       this.#sql.exec(
         `DELETE FROM _dk_participants
@@ -391,6 +410,7 @@ export class RoomStore {
   }
 
   deleteParticipant(participantId: string, connectionId: string): boolean {
+    this.#participantsRevision += 1;
     return (
       this.#sql.exec(
         `DELETE FROM _dk_participants WHERE participant_id = ? AND connection_id = ?`,

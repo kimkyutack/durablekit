@@ -93,6 +93,13 @@ interface BaseContext<Data, Env> {
  * Context for `validate`. Runs before the state transition and may `await`.
  * `state` is a read-only snapshot that can be stale by the time `handler` runs.
  */
+/**
+ * Context for the asynchronous `validate` step. Everything in it is a read-only snapshot:
+ * since Slice 4.2, `state`, `participants` (including each `data`) and `sender` are deeply
+ * frozen at runtime and may be shared with other `validate` runs that saw the same state
+ * version or participant list. Writing to them throws, and the request fails with
+ * `INTERNAL_ERROR`. Do not keep `ctx` after `validate` returns.
+ */
 export interface ValidateContext<State, Data, Env> extends BaseContext<Data, Env> {
   readonly state: DeepReadonly<State>;
   readonly sender: Participant<Data>;
@@ -145,8 +152,12 @@ export interface JoinContext<State, Data, Env> extends MutationContext<State, Da
 export interface DisconnectContext<State, Data, Env> extends MutationContext<State, Data, Env> {
   /** The participant as it was before the disconnect (`connected: true`). */
   readonly participant: Participant<Data>;
-  /** `closed`: close frame; `error`: socket error; `stale`: found without a live socket. */
-  readonly cause: "closed" | "error" | "stale";
+  /**
+   * `closed`: close frame; `error`: socket error; `stale`: found without a live socket, or
+   * still bound to a socket the server is closing for rate limiting (4429) whose close event
+   * has not arrived; `idle`: no counted frame within `idleTimeoutMs` (closed 4408).
+   */
+  readonly cause: "closed" | "error" | "stale" | "idle";
   /** When the seat is released unless the participant reconnects (`now + reconnectGraceMs`). */
   readonly expiresAt: number;
 }
@@ -157,7 +168,8 @@ export interface LeaveContext<State, Data, Env> extends MutationContext<State, D
    * - `left`: the client sent `dk:leave`.
    * - `expired`: the reconnect grace period ended (grace > 0).
    * - `disconnected`: the socket closed or errored (grace 0).
-   * - `stale`: found without a live socket (grace 0).
+   * - `stale`: found without a live socket, or bound to a socket being closed with 4429
+   *   whose close event has not arrived (grace 0).
    */
   readonly reason: "left" | "expired" | "disconnected" | "stale";
 }
@@ -326,6 +338,39 @@ export interface RoomOptions<State, Data, Env, View = unknown> {
    * that would leave a larger state rolls back with `INTERNAL_ERROR`.
    */
   readonly maxStateBytes?: number;
+  /**
+   * Deadline for one `validate` run, in milliseconds (integer, 100 – 60 000, default 10 000;
+   * it cannot be disabled). When it passes, the request is answered `REQUEST_TIMEOUT`
+   * (`details.reason: "validate-timeout"`), nothing is applied or recorded, and the
+   * connection's next request starts. The `validate` promise is not cancelled: its late
+   * result is ignored. Until it settles it still counts against the participant's and the
+   * room's validate limits (docs/PROTOCOL.md › Validate deadline).
+   */
+  readonly validateTimeoutMs?: number;
+  /**
+   * Connection liveness timeout in milliseconds (Slice 4.2b, ADR-0027): `0` (default, off)
+   * or an integer 30 000 – 3 600 000. Requires `reconnectGraceMs > 0`. A connection that
+   * sends no counted frame (an admitted request, an admitted `dk:sync`, or the exact
+   * heartbeat `{"v":1,"type":"dk:ping"}`) for this long is disconnected
+   * (`onDisconnect({ cause: "idle" })`) and closed with 4408 `IDLE_TIMEOUT`, within
+   * 1.25 × the timeout plus alarm latency; the participant keeps the seat for the grace
+   * period and can resume. It measures connection liveness, not player activity.
+   */
+  readonly idleTimeoutMs?: number;
   /** Opt-in per-participant state snapshots (`dk:state`, `dk:welcome.state`, `dk:sync`). */
   readonly sync?: SyncOptions<State, Data, View>;
+  /**
+   * Per-participant ingress token bucket (Slice 4.1). Every frame of an admitted connection
+   * takes one token; without one it is answered `RATE_LIMITED` (`message-rate-limited`), and
+   * sustained violation closes the connection with 4429. There is no switch to disable it.
+   *
+   * - `messagesPerSecond`: refill rate, finite, 1 – 1 000. Default 20.
+   * - `burst`: bucket size, integer, 1 – 1 000, at most 10 seconds of the rate. Default 40.
+   *
+   * 1 000/s is an SDK bound, not a throughput Cloudflare guarantees.
+   */
+  readonly rateLimit?: {
+    readonly messagesPerSecond?: number;
+    readonly burst?: number;
+  };
 }

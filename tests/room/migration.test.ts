@@ -4,12 +4,13 @@ import { describe, expect, it } from "vitest";
 
 import { createRoom, getRoomInfo } from "../../src/index.js";
 import { expectError, expectOk, join, readState, sessionRows } from "./client.js";
+import { sendWindowed } from "./slice-4-1-support.js";
 
 // Slice 3.1 — non-destructive ledger migration v1 → v2 (docs/SLICE_3_1_DESIGN.md §1–2, D10).
 // A real v1 database is produced by recreating the exact v1 `_dk_requests` DDL with rows and
 // `_dk_schema.version = 1`, then evicting the object so the new code migrates it on startup.
 
-type Ns = typeof env.GAME_ROOM | typeof env.SHORT_RETENTION_ROOM;
+type Ns = typeof env.GAME_ROOM | typeof env.SHORT_RETENTION_ROOM | typeof env.BULK_GAME_ROOM;
 let counter = 0;
 
 interface LegacyRow {
@@ -130,11 +131,17 @@ describe("ledger migration v1 → v2 (M1–M4)", () => {
   });
 
   it("M2: legacy rows are exempt from the result cap and expire only by time", async () => {
-    const id = await v1Room("m2", [{ participantId: "alice", requestId: "old-1" }]);
-    const alice = await join(env.GAME_ROOM, id, "alice");
+    // Slice 4.1 (Q-1, docs/SLICE_4_1_DESIGN.md §12.2): BULK_GAME_ROOM and a window of at
+    // most 32 outstanding requests instead of fire-all; every response must be ok.
+    const id = await v1Room(
+      "m2",
+      [{ participantId: "alice", requestId: "old-1" }],
+      env.BULK_GAME_ROOM,
+    );
+    const alice = await join(env.BULK_GAME_ROOM, id, "alice");
     const ids = Array.from({ length: 260 }, (_, i) => `n${String(i)}`);
-    for (const rid of ids) alice.send("counter:inc", {}, rid);
-    await Promise.all(ids.map((rid) => alice.response(rid)));
+    const sent = await sendWindowed(alice, "counter:inc", {}, ids);
+    for (const response of sent) expectOk(response);
     expect(
       (await alice.request("counter:inc", {}, "old-1")) as { error?: { details?: unknown } },
     ).toMatchObject({ ok: false, error: { details: { reason: "legacy" } } });

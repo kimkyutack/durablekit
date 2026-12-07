@@ -30,9 +30,27 @@ export default defineConfig({
       {
         // Room API tests against a test Worker that uses the library's public entry point.
         plugins: [
-          cloudflareTest({ wrangler: { configPath: "./tests/room/fixture/wrangler.jsonc" } }),
+          cloudflareTest({
+            wrangler: { configPath: "./tests/room/fixture/wrangler.jsonc" },
+            // Slice 4.1: enables the internal test hooks of room objects in this project
+            // only (src/durable-object/internal-test-hooks.ts). Never set in wrangler.jsonc.
+            miniflare: {
+              bindings: { DURABLEKIT_INTERNAL_TEST_HOOKS: "enabled-for-tests-only" },
+            },
+          }),
         ],
         test: { name: "room", include: ["tests/room/**/*.test.ts"] },
+      },
+      {
+        // Same fixture Worker as `room`, WITHOUT the internal test-hook binding (a
+        // production-like configuration): checks that the hooks stay absent (Slice 4.1).
+        plugins: [
+          cloudflareTest({ wrangler: { configPath: "./tests/room/fixture/wrangler.jsonc" } }),
+        ],
+        test: {
+          name: "room-hooks-disabled",
+          include: ["tests/room-hooks-disabled/**/*.test.ts"],
+        },
       },
     ],
   },

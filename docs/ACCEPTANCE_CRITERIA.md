@@ -8,14 +8,14 @@ Items still in progress carry a note on what is done and what is missing. Qualit
 - [ ] Clean clone + documented install works.
 - [ ] Quick start takes a developer from zero to a working local room.
 - [ ] TypeScript inference works for client messages, server messages, and room state. — _Phase 2: server-side inference of payload, validate result, state and participant data is type-tested (`tests/unit/define-room.test.ts`). Typed client-side message contracts are not built yet (Phase 5 client)._
-- [x] Errors are actionable and stable. — _`docs/ERROR_CODES.md`; the code set is pinned by `tests/unit/protocol.test.ts`. Since Slice 3.0 every request gets exactly one response, even after unexpected errors (B1b). Note: Slice 3.1 will deliberately change the set (Q2: `DUPLICATE_REQUEST` removed, `IDEMPOTENCY_CONFLICT` and `REQUEST_RESULT_UNAVAILABLE` added)._
+- [x] Errors are actionable and stable. — _`docs/ERROR_CODES.md`; the code set is pinned by `tests/unit/protocol.test.ts`. Since Slice 3.0 every request gets exactly one response, even after unexpected errors (B1b); Slice 4.1 (ADR-0025) restates this as one response **attempt** per accepted request, and frames after a 4429 decision are not answered. Note: Slice 3.1 will deliberately change the set (Q2: `DUPLICATE_REQUEST` removed, `IDEMPOTENCY_CONFLICT` and `REQUEST_RESULT_UNAVAILABLE` added)._
 - [ ] Examples do not require paid Cloudflare resources or production credentials for local tests.
 
 ## Runtime and lifecycle
 
 - [x] Uses SQLite-backed Durable Object class migration for new namespaces. — _`exports` with `storage: "sqlite"` (ADR-0008); a KV-backed class is detected at startup (`STORAGE_UNAVAILABLE` test)._
 - [x] Uses Hibernatable WebSocket API correctly. — _Verified locally only (PLATFORM_SPIKE.md, `tests/room` hibernation tests). Production verification is pending owner approval._
-- [x] Handles constructor re-entry/object eviction without losing required durable state. — _`tests/room/lifecycle.test.ts` › hibernation and recovery; startup check idempotency._
+- [x] Handles constructor re-entry/object eviction without losing required durable state. — _`tests/room/lifecycle.test.ts` › hibernation and recovery; startup check idempotency. Verified locally only (eviction is simulated in workerd); not verified on Cloudflare._
 - [ ] Handles normal close, abrupt close, duplicate lifecycle events, and reconnect. — _Phase 2: normal close, abrupt close (reconciliation, `stale`), duplicate create/close and connection replacement are tested. Resume/grace-period reconnect is Phase 4._
 - [x] Multi-client room isolation is tested. — _`tests/room/concurrency.test.ts` › room isolation; spike broadcast isolation._
 - [ ] Deployment/update behavior and WebSocket caveats are documented.
@@ -24,7 +24,7 @@ Items still in progress carry a note on what is done and what is missing. Qualit
 
 - [x] Wire envelope is versioned. — _`docs/PROTOCOL.md`; `UNSUPPORTED_PROTOCOL_VERSION` tests._
 - [x] All inbound client payloads are runtime validated. — _Envelope parser plus a required per-type `payload` parser._
-- [ ] Payload size and message rate are bounded. — _Size: yes (`maxMessageBytes`, 1009). Rate: only `dk:sync` is rate-limited (Slice 3.2, interim token bucket); general rate limiting is Phase 4._
+- [ ] Payload size and message rate are bounded. — _Size: yes (`maxMessageBytes`, 1009) plus a value-count limit of 16 400 per frame (Slice 4.1, T1–T8). Rate: Slice 4.1 implements the per-participant ingress bucket, queue budgets and 4429 escalation (ADR-0025), locally tested. T1–T13 pass locally; the T12 mutation check (M1, M2) fails T11 as required. **Not checked:** nothing is verified on Cloudflare (V1–V8). Room-wide throughput is not capped (design §8)._
 - [ ] Clients cannot directly mutate authoritative state. — _Phase 2: by construction, state only changes in server handlers. Slice 3.2: `dk:sync` is read-only (tests 28, 49 show state, version and ledger unchanged), client-sent `dk:` types other than `dk:sync` get `UNKNOWN_MESSAGE_TYPE`, and view output never flows back. Kept open until the Phase 3 review signs off the server-owned state APIs._
 - [x] Idempotency scope, retention, and conflict behavior are explicit. — _Slice 3.1: scope is (participant, request id) per room; retention is 10 min; 256 replayable results and 4 096 live ids per participant; replay, `IDEMPOTENCY_CONFLICT` and `REQUEST_RESULT_UNAVAILABLE` (docs/PROTOCOL.md › Idempotency, ADR-0019). Slice 3.3 D11 changes the rules on connection replacement: committed → replay or conflict; uncommitted → the new connection takes the id over; a late request from the old connection is blocked (PROTOCOL.md › Connection replacement). Tested in `tests/room/idempotency.test.ts` and `migration.test.ts`; mutation-checked._
 - [x] Persistence writes use transactional semantics where needed. — _Every transition is one `transactionSync`; rollback is tested for handler and join failures. Since Slice 3.0 the response frame is also encoded inside the transaction, so an unencodable or oversized result rolls back (B1, `tests/room/failure-handling.test.ts`)._

@@ -24,8 +24,24 @@ export const MIN_STATE_BYTES = 1024;
 export const MAX_STATE_BYTES_LIMIT = 4 * 1024 * 1024;
 /** Participant cap for sync-enabled rooms until platform verification (D9). */
 export const MAX_SYNC_PARTICIPANTS = 100;
+/** Default deadline for one `validate` run (Slice 4.2 §4.7, Q-A1). */
+export const DEFAULT_VALIDATE_TIMEOUT_MS = 10_000;
+/** Bounds of `validateTimeoutMs` (Slice 4.2 §4.7); there is no switch to disable it. */
+export const MIN_VALIDATE_TIMEOUT_MS = 100;
+export const MAX_VALIDATE_TIMEOUT_MS = 60_000;
+/** Bounds of a positive `idleTimeoutMs` (Slice 4.2b, ADR-0027); `0` turns it off. */
+export const MIN_IDLE_TIMEOUT_MS = 30_000;
+export const MAX_IDLE_TIMEOUT_MS = 60 * 60 * 1000;
 /** Upper bound for `reconnectGraceMs` (1 hour, SLICE_3_3_DESIGN D12). */
 export const MAX_RECONNECT_GRACE_MS = 60 * 60 * 1000;
+/** Default sustained ingress rate per participant (frames per second, Slice 4.1 §9). */
+export const DEFAULT_MESSAGES_PER_SECOND = 20;
+/** Default ingress burst per participant (frames, Slice 4.1 §9). */
+export const DEFAULT_MESSAGE_BURST = 40;
+/** Upper bound of `rateLimit.messagesPerSecond` and `rateLimit.burst` (an SDK bound, §10.6). */
+const MAX_RATE_LIMIT = 1000;
+/** `burst / messagesPerSecond` must not exceed this many seconds (§9). */
+const MAX_BURST_SECONDS = 10;
 
 /** Class generated for a room definition; export a subclass of it from your Worker. */
 export type RoomDurableObjectClass<State, Data, Env> = new (
@@ -69,6 +85,46 @@ function integerOption(
     throw new TypeError(`${name} must be an integer from ${String(min)} to ${String(max)}.`);
   }
   return resolved;
+}
+
+function resolveRateLimit(value: RoomOptions<unknown, unknown, unknown>["rateLimit"]): {
+  readonly messagesPerSecond: number;
+  readonly burst: number;
+} {
+  if (value === undefined) {
+    return { messagesPerSecond: DEFAULT_MESSAGES_PER_SECOND, burst: DEFAULT_MESSAGE_BURST };
+  }
+  if (typeof value !== "object" || (value as unknown) === null || Array.isArray(value)) {
+    throw new TypeError("rateLimit must be an object.");
+  }
+  for (const key of Object.keys(value)) {
+    if (key !== "messagesPerSecond" && key !== "burst") {
+      throw new TypeError(`rateLimit.${key} is not a known option.`);
+    }
+  }
+  const messagesPerSecond = value.messagesPerSecond ?? DEFAULT_MESSAGES_PER_SECOND;
+  if (
+    typeof messagesPerSecond !== "number" ||
+    !Number.isFinite(messagesPerSecond) ||
+    messagesPerSecond < 1 ||
+    messagesPerSecond > MAX_RATE_LIMIT
+  ) {
+    throw new TypeError(
+      `rateLimit.messagesPerSecond must be a finite number from 1 to ${String(MAX_RATE_LIMIT)}.`,
+    );
+  }
+  const burst = integerOption(
+    "rateLimit.burst",
+    value.burst,
+    DEFAULT_MESSAGE_BURST,
+    MAX_RATE_LIMIT,
+  );
+  if (burst / messagesPerSecond > MAX_BURST_SECONDS) {
+    throw new TypeError(
+      `rateLimit.burst (${String(burst)}) must not exceed ${String(MAX_BURST_SECONDS)} seconds of rateLimit.messagesPerSecond (${String(messagesPerSecond)}).`,
+    );
+  }
+  return { messagesPerSecond, burst };
 }
 
 function resolveSync<State, Data, View>(
@@ -146,6 +202,20 @@ export function defineRoom<State, Data = unknown, Env = Cloudflare.Env, View = u
       `reconnectGraceMs (${String(reconnectGraceMs)}) must not exceed requestIdRetentionMs (${String(requestIdRetentionMs)}).`,
     );
   }
+  const idleTimeoutMs = options.idleTimeoutMs ?? 0;
+  if (
+    !Number.isInteger(idleTimeoutMs) ||
+    (idleTimeoutMs !== 0 &&
+      (idleTimeoutMs < MIN_IDLE_TIMEOUT_MS || idleTimeoutMs > MAX_IDLE_TIMEOUT_MS))
+  ) {
+    throw new TypeError(
+      `idleTimeoutMs must be 0 or an integer from ${String(MIN_IDLE_TIMEOUT_MS)} to ${String(MAX_IDLE_TIMEOUT_MS)}.`,
+    );
+  }
+  // ADR-0027 (Q-7): idle only ever disconnects; the seat must survive for a resume.
+  if (idleTimeoutMs > 0 && reconnectGraceMs === 0) {
+    throw new TypeError("idleTimeoutMs requires reconnectGraceMs > 0.");
+  }
   const handlers = new Map<string, InternalMessageHandler<State, Data, Env>>();
   const resolved: ResolvedRoomDefinition<State, Data, Env> = {
     initialState: options.initialState,
@@ -170,7 +240,16 @@ export function defineRoom<State, Data = unknown, Env = Cloudflare.Env, View = u
       MAX_STATE_BYTES_LIMIT,
       MIN_STATE_BYTES,
     ),
+    validateTimeoutMs: integerOption(
+      "validateTimeoutMs",
+      options.validateTimeoutMs,
+      DEFAULT_VALIDATE_TIMEOUT_MS,
+      MAX_VALIDATE_TIMEOUT_MS,
+      MIN_VALIDATE_TIMEOUT_MS,
+    ),
+    idleTimeoutMs,
     sync,
+    rateLimit: resolveRateLimit(options.rateLimit),
     onJoin: options.onJoin,
     onLeave: options.onLeave,
     onDisconnect: options.onDisconnect,

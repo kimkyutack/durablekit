@@ -12,6 +12,16 @@
       { "name": "SYNC_ROOM", "class_name": "SyncRoom" },
       { "name": "SESSION_ROOM", "class_name": "SessionRoom" },
       { "name": "ALARM_OVERRIDE_ROOM", "class_name": "AlarmOverrideRoom" },
+      // Slice 4.1 test fixtures (docs/SLICE_4_1_DESIGN.md §19.2).
+      { "name": "BULK_GAME_ROOM", "class_name": "BulkGameRoom" },
+      { "name": "SMALL_LIMIT_ROOM", "class_name": "SmallLimitRoom" },
+      { "name": "LARGE_FRAME_ROOM", "class_name": "LargeFrameRoom" },
+      // Slice 4.2 test fixtures (docs/SLICE_4_2_DESIGN.md §4.8).
+      { "name": "VALIDATE_TIMEOUT_ROOM", "class_name": "ValidateTimeoutRoom" },
+      { "name": "SNAPSHOT_BUDGET_ROOM", "class_name": "SnapshotBudgetRoom" },
+      { "name": "SYNC_TIMEOUT_ROOM", "class_name": "SyncTimeoutRoom" },
+      // Slice 4.2b idle-timeout fixture (docs/SLICE_4_2B_DESIGN_REVIEW.md §9).
+      { "name": "IDLE_ROOM", "class_name": "IdleRoom" },
     ],
   },
   "exports": {
@@ -20,6 +30,13 @@
     "SyncRoom": { "type": "durable-object", "storage": "sqlite" },
     "SessionRoom": { "type": "durable-object", "storage": "sqlite" },
     "AlarmOverrideRoom": { "type": "durable-object", "storage": "sqlite" },
+    "BulkGameRoom": { "type": "durable-object", "storage": "sqlite" },
+    "SmallLimitRoom": { "type": "durable-object", "storage": "sqlite" },
+    "LargeFrameRoom": { "type": "durable-object", "storage": "sqlite" },
+    "ValidateTimeoutRoom": { "type": "durable-object", "storage": "sqlite" },
+    "SnapshotBudgetRoom": { "type": "durable-object", "storage": "sqlite" },
+    "SyncTimeoutRoom": { "type": "durable-object", "storage": "sqlite" },
+    "IdleRoom": { "type": "durable-object", "storage": "sqlite" },
     // Deliberately KV-backed to exercise the startup storage check (ADR-0016).
     // Cloudflare rejects new KV-backed namespaces in production; this is a local fixture.
     "KvRoom": { "type": "durable-object", "storage": "legacy-kv" },

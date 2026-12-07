@@ -9,6 +9,8 @@ import {
 } from "../../src/durable-object/room-object.js";
 import { createRoom } from "../../src/index.js";
 import { expectError, expectOk, join, readState, type RoomTestClient } from "./client.js";
+import { sendWindowed } from "./slice-4-1-support.js";
+import { eventsWithPrefix, openGate, releaseGate, waitForEvent } from "./fixture/gates.js";
 
 // Slice 3.1 — idempotency v2 (docs/SLICE_3_1_DESIGN.md). Real workerd + SQLite; races are
 // forced with `validate` delays and connection replacement.
@@ -69,13 +71,6 @@ async function seedLedger(
       }
     });
   });
-}
-
-/** Elapsed milliseconds of an async step. */
-async function timed<T>(fn: () => Promise<T>): Promise<[T, number]> {
-  const start = Date.now();
-  const value = await fn();
-  return [value, Date.now() - start];
 }
 
 describe("replay and conflict (I1–I4)", () => {
@@ -240,20 +235,34 @@ describe("connection replacement around a retry (B2, Q8)", () => {
   });
 
   it("during: the retry takes over the replaced original's claim (D11), which aborts uncommitted; it runs once", async () => {
+    // Deterministic since Slice 4.1 (the former `elapsed < 250 ms` check flaked at 259 ms):
+    // both copies wait in validate on one gate (fixture/gates.ts), so "not waited for" is
+    // shown by order, not by time. Gates live in the room's I/O context (workerd).
     const id = await newRoom("repl-during");
+    const inRoom = <T>(fn: () => T | Promise<T>) => runInDurableObject(stub(id), () => fn());
+    const gate = await inRoom(() => openGate(`d11-during-${id}`));
     const old = await join(env.GAME_ROOM, id, "alice");
-    old.send("counter:inc", { delayMs: 150 }, "X"); // claims X, then validates
-    await scheduler.wait(20);
+    old.send("gate:inc", { gate }, "X"); // claims X, then waits in validate
+    await inRoom(() => waitForEvent(`${gate}/X:validate-start`));
     const fresh = await join(env.GAME_ROOM, id, "alice"); // replacement between claim and commit
 
-    const [response, elapsed] = await timed(() =>
-      fresh.request("counter:inc", { delayMs: 150 }, "X"),
-    );
+    const pending = fresh.request("gate:inc", { gate }, "X");
+    // D11 (Slice 3.3): a claim of a connection that is no longer current is not waited for.
+    // The retry reaches its own validate while the original is still inside its validate.
+    await inRoom(() => waitForEvent(`${gate}/X:validate-start`, 2));
+    expect(await inRoom(() => eventsWithPrefix(`${gate}/`))).toEqual([
+      `${gate}/X:validate-start`,
+      `${gate}/X:validate-start`,
+    ]);
+    await inRoom(() => {
+      releaseGate(gate);
+    });
+    const response = await pending;
     expect(response).toMatchObject({ ok: true, result: { counter: 1 } });
     expect(response).not.toHaveProperty("replayed");
-    // D11 (Slice 3.3): a claim of a connection that is no longer current is not waited for.
-    expect(elapsed).toBeLessThan(250);
-    await scheduler.wait(200); // the original finishes validating and hits its re-check
+    // The original also finished validating and hit its re-check: it never committed.
+    await inRoom(() => waitForEvent(`${gate}/X:validate-end`, 2));
+    expect(await inRoom(() => eventsWithPrefix(`${gate}/X:handler`))).toHaveLength(1);
     expect((await readState(stub(id))).state.counter).toBe(1);
     expect((await ledger(id)).map((r) => r.request_id)).toEqual(["X"]);
     fresh.close();
@@ -292,19 +301,54 @@ describe("connection replacement around a retry (B2, Q8)", () => {
   });
 
   it("a different payload on the new connection takes over the uncommitted original (D11); only it applies", async () => {
+    // Deterministic since Slice 4.1 (formerly `elapsed < 150 ms` plus fixed sleeps): the
+    // original waits in validate on a closed gate, the retry's gate is already open, so "did
+    // not wait for the original" is shown by event order, not by time (fixture/gates.ts).
     const id = await newRoom("repl-conflict");
+    const inRoom = <T>(fn: () => T | Promise<T>) => runInDurableObject(stub(id), () => fn());
+    const held = await inRoom(() => openGate(`d11-conflict-held-${id}`));
+    const open = await inRoom(() => {
+      const name = openGate(`d11-conflict-open-${id}`);
+      releaseGate(name);
+      return name;
+    });
     const old = await join(env.GAME_ROOM, id, "alice");
-    old.send("counter:inc", { by: 1, delayMs: 200 }, "X");
-    await scheduler.wait(20);
-    const fresh = await join(env.GAME_ROOM, id, "alice");
-    const [response, elapsed] = await timed(() => fresh.request("counter:inc", { by: 2 }, "X"));
-    // The replaced original can never commit (Q8), so the id is free for the new payload.
+    old.send("gate:inc", { gate: held, by: 1 }, "X"); // claims X, then waits in validate
+    await inRoom(() => waitForEvent(`${held}/X:validate-start`));
+    const fresh = await join(env.GAME_ROOM, id, "alice"); // replacement between claim and commit
+
+    // D11: the replaced original's claim is taken over, not waited for. The retry (a
+    // different payload) validates and commits while the original is still in its validate.
+    const response = await fresh.request("gate:inc", { gate: open, by: 2 }, "X");
     expect(response).toMatchObject({ ok: true, result: { counter: 2 } });
-    expect(elapsed).toBeLessThan(150); // did not wait for the original
-    await scheduler.wait(250); // the original finishes validating and aborts at its re-check
+    expect(response).not.toHaveProperty("replayed");
+    expect(await inRoom(() => eventsWithPrefix(`${held}/`))).toEqual([`${held}/X:validate-start`]);
+    expect(await inRoom(() => eventsWithPrefix(`${open}/`))).toEqual([
+      `${open}/X:validate-start`,
+      `${open}/X:validate-end`,
+      `${open}/X:handler`,
+    ]);
+
+    // Release the original: it finishes validating and aborts at its re-check (Q8).
+    await inRoom(() => {
+      releaseGate(held);
+    });
+    await inRoom(() => waitForEvent(`${held}/X:validate-end`));
+    expect(await inRoom(() => eventsWithPrefix(`${held}/X:handler`))).toEqual([]);
     expect((await readState(stub(id))).state.counter).toBe(2);
+    expect((await ledger(id)).map((r) => r.request_id)).toEqual(["X"]);
     // The id is now bound to the new payload: the original payload conflicts.
-    expectError(await fresh.request("counter:inc", { by: 1 }, "X"), "IDEMPOTENCY_CONFLICT");
+    expectError(
+      await fresh.request("gate:inc", { gate: held, by: 1 }, "X"),
+      "IDEMPOTENCY_CONFLICT",
+    );
+    // Exactly one handler run across both copies and the conflicting retry.
+    const handlers = await inRoom(() => [
+      ...eventsWithPrefix(`${held}/X:handler`),
+      ...eventsWithPrefix(`${open}/X:handler`),
+    ]);
+    expect(handlers).toEqual([`${open}/X:handler`]);
+    expect((await readState(stub(id))).state.counter).toBe(2);
     fresh.close();
   });
 
@@ -347,15 +391,20 @@ describe("retention and limits (I13–I17)", () => {
   });
 
   it(`keeps exactly ${String(MAX_STORED_RESULTS_PER_PARTICIPANT)} replayable results`, async () => {
-    const id = await newRoom("cap-boundary");
-    const alice = await join(env.GAME_ROOM, id, "alice");
+    // Slice 4.1 (Q-1, docs/SLICE_4_1_DESIGN.md §12.2): BULK_GAME_ROOM and a window of at
+    // most 32 outstanding requests instead of fire-all; every response must be ok. The
+    // ledger insertion order, and so every cap assertion below, is unchanged.
+    const ns = env.BULK_GAME_ROOM;
+    const id = `cap-boundary-${String(++counter)}`;
+    expect((await createRoom(ns, id)).ok).toBe(true);
+    const alice = await join(ns, id, "alice");
     const n = MAX_STORED_RESULTS_PER_PARTICIPANT;
     const ids = Array.from({ length: n }, (_, i) => `c${String(i)}`);
-    for (const rid of ids) alice.send("counter:inc", {}, rid);
-    await Promise.all(ids.map((rid) => alice.response(rid)));
+    const sent = await sendWindowed(alice, "counter:inc", {}, ids);
+    for (const response of sent) expectOk(response);
     // At the boundary nothing is evicted: the oldest still replays.
     expect(await alice.request("counter:inc", {}, "c0")).toMatchObject({ replayed: true });
-    expect((await ledger(id)).every((r) => r.result_status === "stored")).toBe(true);
+    expect((await ledger(id, ns)).every((r) => r.result_status === "stored")).toBe(true);
 
     // One more pushes the oldest out: it becomes a tombstone that is never re-executed.
     expectOk(await alice.request("counter:inc", {}, "c-extra"));
@@ -366,12 +415,12 @@ describe("retention and limits (I13–I17)", () => {
     expect(await alice.request("counter:inc", {}, "c1")).toMatchObject({ replayed: true });
     expect(await alice.request("counter:inc", {}, "c-extra")).toMatchObject({ replayed: true });
 
-    const rows = await ledger(id);
+    const rows = await ledger(id, ns);
     expect(rows.filter((r) => r.result_status === "stored")).toHaveLength(n);
     expect(rows.filter((r) => r.result_status === "evicted").map((r) => r.request_id)).toEqual([
       "c0",
     ]);
-    expect((await readState(stub(id))).state.counter).toBe(n + 1);
+    expect((await readState(ns.getByName(id))).state.counter).toBe(n + 1);
     alice.close();
   });
 

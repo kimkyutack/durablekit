@@ -97,6 +97,12 @@ export const ERROR_CODES = {
     closeCode: 4503,
     description: "The room's SQLite storage is unavailable or in an unexpected state.",
   },
+  REQUEST_TIMEOUT: {
+    httpStatus: 504,
+    closeCode: null,
+    description:
+      "The request's validate step did not settle within validateTimeoutMs (details.reason: validate-timeout). Nothing was applied or recorded; resend with the same id.",
+  },
 } as const satisfies Record<
   string,
   { httpStatus: number; closeCode: number | null; description: string }
@@ -119,6 +125,12 @@ export const CLOSE_CODES = {
   SESSION_REPLACED: 4001,
   /** Close code used when an application-defined error code rejects a join. */
   APPLICATION_REJECTED: 4400,
+  /**
+   * The connection sent no counted frame within the room's `idleTimeoutMs` (Slice 4.2b,
+   * ADR-0027; reason `IDLE_TIMEOUT`). The participant stays seated for the reconnect grace
+   * period: reconnect with the resume token.
+   */
+  IDLE_TIMEOUT: 4408,
 } as const;
 
 /** Application error codes: upper snake case, 2–64 characters. */

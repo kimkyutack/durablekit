@@ -10,6 +10,7 @@ import {
   type RoomDefinition,
   type SyncMetrics,
 } from "../../../src/index.js";
+import { gatePromise, recordContext, recordEvent } from "./gates.js";
 
 export interface PlayerData {
   readonly name: string;
@@ -25,6 +26,8 @@ export interface TestState {
   players: Record<string, { name: string }>;
   joins: number;
   leaves: string[];
+  /** Slice 4.2 snapshot-budget tests: padding that sets the state JSON size. */
+  pad?: string;
 }
 
 export interface FixtureEnv {
@@ -34,7 +37,17 @@ export interface FixtureEnv {
   readonly SYNC_ROOM: DurableObjectNamespace<SyncRoom>;
   readonly SESSION_ROOM: DurableObjectNamespace<SessionRoom>;
   readonly ALARM_OVERRIDE_ROOM: DurableObjectNamespace<AlarmOverrideRoom>;
+  readonly BULK_GAME_ROOM: DurableObjectNamespace<BulkGameRoom>;
+  readonly SMALL_LIMIT_ROOM: DurableObjectNamespace<SmallLimitRoom>;
+  readonly LARGE_FRAME_ROOM: DurableObjectNamespace<LargeFrameRoom>;
+  readonly VALIDATE_TIMEOUT_ROOM: DurableObjectNamespace<ValidateTimeoutRoom>;
+  readonly SNAPSHOT_BUDGET_ROOM: DurableObjectNamespace<SnapshotBudgetRoom>;
+  readonly SYNC_TIMEOUT_ROOM: DurableObjectNamespace<SyncTimeoutRoom>;
+  readonly IDLE_ROOM: DurableObjectNamespace<IdleRoom>;
 }
+
+/** `gate:first`: request keys whose first `validate` already ran (per isolate). */
+const firstRuns = new Set<string>();
 
 /** Errors passed to onError, per isolate (read through the `takeErrors` RPC method). */
 const recordedErrors: { message: string; info: ErrorInfo }[] = [];
@@ -84,7 +97,13 @@ function unencodableResult(kind: string): { value: string } {
 }
 
 function buildGame(
-  options: { requestIdRetentionMs?: number } = {},
+  options: {
+    requestIdRetentionMs?: number;
+    maxMessageBytes?: number;
+    rateLimit?: { readonly messagesPerSecond: number; readonly burst: number };
+    validateTimeoutMs?: number;
+    maxStateBytes?: number;
+  } = {},
 ): RoomDefinition<TestState, PlayerData, FixtureEnv> {
   const game = defineRoom<TestState, PlayerData, FixtureEnv>({
     initialState: () => ({ counter: 0, log: [], items: {}, players: {}, joins: 0, leaves: [] }),
@@ -92,6 +111,12 @@ function buildGame(
     ...(options.requestIdRetentionMs === undefined
       ? {}
       : { requestIdRetentionMs: options.requestIdRetentionMs }),
+    ...(options.maxMessageBytes === undefined ? {} : { maxMessageBytes: options.maxMessageBytes }),
+    ...(options.rateLimit === undefined ? {} : { rateLimit: options.rateLimit }),
+    ...(options.validateTimeoutMs === undefined
+      ? {}
+      : { validateTimeoutMs: options.validateTimeoutMs }),
+    ...(options.maxStateBytes === undefined ? {} : { maxStateBytes: options.maxStateBytes }),
     onJoin: (ctx) => {
       if (ctx.participant.data.role === "banned") {
         throw new RoomError("FORBIDDEN", "This participant is banned.");
@@ -112,6 +137,162 @@ function buildGame(
       ctx.broadcast("player:left", { id: ctx.participant.id, reason: ctx.reason });
     },
     onError: record,
+  });
+
+  // Test-only, deterministic: `validate` waits on a gate the test opens and releases
+  // (fixture/gates.ts). Events are `<gate>/<requestId>:validate-start|validate-end|handler`.
+  // Extra payload fields (e.g. `pad`) are ignored.
+  game.onMessage("gate:inc", {
+    payload: (input) => {
+      const body = object(input);
+      if (typeof body.gate !== "string" || gatePromise(body.gate) === undefined) {
+        throw new RoomError("INVALID_MESSAGE", "`gate` must name an open gate.");
+      }
+      // Optional `by` (default 1) lets the D11 different-payload test change the fingerprint
+      // and the applied amount. Frames without `by` (T11–T13) are unchanged.
+      const by = body.by ?? 1;
+      if (typeof by !== "number" || !Number.isInteger(by) || by < 1) {
+        throw new RoomError("INVALID_MESSAGE", "`by` must be a positive integer.");
+      }
+      return { gate: body.gate, by };
+    },
+    validate: async (ctx, payload) => {
+      recordEvent(`${payload.gate}/${ctx.requestId}:validate-start`);
+      await gatePromise(payload.gate);
+      recordEvent(`${payload.gate}/${ctx.requestId}:validate-end`);
+    },
+    handler: (ctx, payload) => {
+      recordEvent(`${payload.gate}/${ctx.requestId}:handler`);
+      ctx.state.counter += payload.by;
+      ctx.state.log.push(ctx.requestId);
+      return { counter: ctx.state.counter };
+    },
+  });
+
+  // Slice 4.2: the same frame shape as `gate:inc` (so the same admission cost) but without
+  // `validate`. Used to hold admission records in a queue without holding a validate.
+  game.onMessage("gate:plain", {
+    payload: (input) => {
+      const body = object(input);
+      if (typeof body.gate !== "string") throw new RoomError("INVALID_MESSAGE", "`gate` needed.");
+      return body.gate;
+    },
+    handler: () => ({ plain: true }),
+  });
+
+  // Slice 4.2: records the validate context (identity and freezing checks), optionally
+  // tries one mutation, waits on the gate, then records the state it still sees.
+  game.onMessage("ctx:probe", {
+    payload: (input) => {
+      const body = object(input);
+      if (typeof body.gate !== "string" || gatePromise(body.gate) === undefined) {
+        throw new RoomError("INVALID_MESSAGE", "`gate` must name an open gate.");
+      }
+      const mutate = body.mutate ?? null;
+      if (
+        mutate !== null &&
+        mutate !== "state" &&
+        mutate !== "state-nested" &&
+        mutate !== "data" &&
+        mutate !== "participants" &&
+        mutate !== "sender"
+      ) {
+        throw new RoomError("INVALID_MESSAGE", "unknown mutation");
+      }
+      return { gate: body.gate, mutate };
+    },
+    validate: async (ctx, payload) => {
+      const key = `${payload.gate}/${ctx.requestId}`;
+      recordContext(key, ctx);
+      recordEvent(`${key}:validate-start`);
+      // Deliberate violations of the read-only contract (casts bypass the types).
+      const loose = ctx as unknown as {
+        state: { counter: number; log: string[] };
+        participants: { data: { name: string } }[];
+        sender: { data: { name: string } };
+      };
+      if (payload.mutate === "state") loose.state.counter = -1;
+      if (payload.mutate === "state-nested") loose.state.log.push("mutated");
+      if (payload.mutate === "participants") loose.participants.push(loose.sender);
+      if (payload.mutate === "data") {
+        const first = loose.participants[0];
+        if (first !== undefined) first.data.name = "mutated";
+      }
+      if (payload.mutate === "sender") loose.sender.data.name = "mutated";
+      await gatePromise(payload.gate);
+      recordContext(`${key}:after`, ctx.state);
+      recordEvent(`${key}:validate-end`);
+    },
+    handler: (ctx, payload) => {
+      recordEvent(`${payload.gate}/${ctx.requestId}:handler`);
+      ctx.state.counter += 1;
+      return { counter: ctx.state.counter };
+    },
+  });
+
+  // Slice 4.2: sets the size of the state JSON (snapshot budget tests).
+  game.onMessage("state:pad", {
+    payload: (input) => {
+      const bytes = object(input).bytes;
+      if (typeof bytes !== "number" || !Number.isInteger(bytes) || bytes < 0) {
+        throw new RoomError("INVALID_MESSAGE", "`bytes` must be a non-negative integer.");
+      }
+      return bytes;
+    },
+    handler: (ctx, bytes) => {
+      ctx.state.pad = "x".repeat(bytes);
+      return { padded: bytes };
+    },
+  });
+
+  // Slice 4.2: `validate` settles `afterMs` after it starts (a timer it owns), resolving
+  // or, with `reject: true`, rejecting.
+  game.onMessage("validate:after", {
+    payload: (input) => {
+      const body = object(input);
+      const afterMs = body.afterMs;
+      if (typeof afterMs !== "number" || !Number.isInteger(afterMs) || afterMs < 0) {
+        throw new RoomError("INVALID_MESSAGE", "`afterMs` must be a non-negative integer.");
+      }
+      return { afterMs, reject: body.reject === true };
+    },
+    validate: async (ctx, payload) => {
+      recordEvent(`after/${ctx.requestId}:validate-start`);
+      await new Promise<void>((resolve) => setTimeout(resolve, payload.afterMs));
+      recordEvent(`after/${ctx.requestId}:validate-end`);
+      if (payload.reject) throw new RoomError("FORBIDDEN", "late rejection");
+    },
+    handler: (ctx) => {
+      recordEvent(`after/${ctx.requestId}:handler`);
+      ctx.state.counter += 1;
+      return { counter: ctx.state.counter };
+    },
+  });
+
+  // Slice 4.2: the first `validate` of a request id waits on the gate; every later run of
+  // the same id (a retry) returns at once. Same payload, so retries keep the fingerprint.
+  game.onMessage("gate:first", {
+    payload: (input) => {
+      const body = object(input);
+      if (typeof body.gate !== "string" || gatePromise(body.gate) === undefined) {
+        throw new RoomError("INVALID_MESSAGE", "`gate` must name an open gate.");
+      }
+      return body.gate;
+    },
+    validate: async (ctx, gate) => {
+      const key = `${gate}/${ctx.requestId}`;
+      const first = !firstRuns.has(key);
+      firstRuns.add(key);
+      recordEvent(`${key}:validate-start`);
+      if (first) await gatePromise(gate);
+      recordEvent(`${key}:validate-end`);
+    },
+    handler: (ctx, gate) => {
+      recordEvent(`${gate}/${ctx.requestId}:handler`);
+      ctx.state.counter += 1;
+      ctx.state.log.push(ctx.requestId);
+      return { counter: ctx.state.counter };
+    },
   });
 
   game.onMessage("counter:inc", {
@@ -302,6 +483,13 @@ function buildGame(
     handler: (_ctx, text) => ({ echo: text }),
   });
 
+  // Slice 4.1 value-count tests: accepts any payload. The one-character name lets tests
+  // build the densest envelope-valid frame of docs/SLICE_4_1_DESIGN.md §5.9.2.
+  game.onMessage("t", {
+    payload: (input) => input,
+    handler: () => ({ accepted: true }),
+  });
+
   return game;
 }
 
@@ -317,6 +505,47 @@ export class GameRoom extends gameDefinition.DurableObject {
 }
 export class ShortRetentionRoom extends shortRetentionDefinition.DurableObject {}
 export class KvRoom extends kvDefinition.DurableObject {}
+
+// ------------------------------------------------------------------ Slice 4.1 fixtures
+
+// docs/SLICE_4_1_DESIGN.md §12.2 and §19.2. Test-only limits, passed through the public
+// `rateLimit` option; the production defaults (20/s, burst 40) are not changed by them.
+
+/** `rateLimit` of BULK_GAME_ROOM (bulk ledger tests through a ≤ 32 window). */
+export const BULK_RATE_LIMIT = { messagesPerSecond: 1_000, burst: 1_000 } as const;
+/** `rateLimit` of SMALL_LIMIT_ROOM: escalation threshold T = max(16, 2 × 4) = 16. */
+export const SMALL_RATE_LIMIT = { messagesPerSecond: 1, burst: 4 } as const;
+/** `maxMessageBytes` of LARGE_FRAME_ROOM: ≥ 32 801, so the pre-parse scan can run. */
+export const LARGE_FRAME_BYTES = 1024 * 1024;
+
+const bulkDefinition = buildGame({ rateLimit: BULK_RATE_LIMIT });
+const smallLimitDefinition = buildGame({ rateLimit: SMALL_RATE_LIMIT });
+const largeFrameDefinition = buildGame({ maxMessageBytes: LARGE_FRAME_BYTES });
+
+export class BulkGameRoom extends bulkDefinition.DurableObject {}
+export class SmallLimitRoom extends smallLimitDefinition.DurableObject {}
+export class LargeFrameRoom extends largeFrameDefinition.DurableObject {}
+
+// ------------------------------------------------------------------ Slice 4.2 fixtures
+
+/** `validateTimeoutMs` of the Slice 4.2 fixtures: the smallest allowed value. */
+export const FIXTURE_VALIDATE_TIMEOUT_MS = 100;
+/** `maxStateBytes` of SNAPSHOT_BUDGET_ROOM: the pinned-state budget is 2 × 1 024 bytes. */
+export const SNAPSHOT_ROOM_STATE_BYTES = 1024;
+
+const validateTimeoutDefinition = buildGame({ validateTimeoutMs: FIXTURE_VALIDATE_TIMEOUT_MS });
+const snapshotBudgetDefinition = buildGame({
+  validateTimeoutMs: FIXTURE_VALIDATE_TIMEOUT_MS,
+  maxStateBytes: SNAPSHOT_ROOM_STATE_BYTES,
+});
+
+export class ValidateTimeoutRoom extends validateTimeoutDefinition.DurableObject {
+  /** Test-only: drains errors recorded by onError in this isolate. */
+  takeErrors(): { message: string; info: ErrorInfo }[] {
+    return recordedErrors.splice(0, recordedErrors.length);
+  }
+}
+export class SnapshotBudgetRoom extends snapshotBudgetDefinition.DurableObject {}
 
 // ------------------------------------------------------------------ Slice 3.2 sync fixture
 
@@ -414,9 +643,12 @@ function syncView(state: SyncState, p: { id: string; data: SyncData }): unknown 
   };
 }
 
-function buildSync() {
+function buildSync(options: { validateTimeoutMs?: number } = {}) {
   const room = defineRoom<SyncState, SyncData, FixtureEnv>({
     maxParticipants: 100,
+    ...(options.validateTimeoutMs === undefined
+      ? {}
+      : { validateTimeoutMs: options.validateTimeoutMs }),
     initialState: ({ roomId, metadata }) => {
       const state: SyncState = {
         roomId,
@@ -471,6 +703,25 @@ function buildSync() {
     handler: (ctx, payload) => {
       ctx.state.counter += payload.by;
       ctx.broadcast("counter:changed", { counter: ctx.state.counter });
+      return { counter: ctx.state.counter };
+    },
+  });
+  // Slice 4.2 (OR8): `validate` waits on a gate (fixture/gates.ts), then the handler commits.
+  room.onMessage("gate:wait", {
+    payload: (input) => {
+      const gate = object(input).gate;
+      if (typeof gate !== "string" || gatePromise(gate) === undefined) {
+        throw new RoomError("INVALID_MESSAGE", "`gate` must name an open gate.");
+      }
+      return gate;
+    },
+    validate: async (ctx, gate) => {
+      recordEvent(`${gate}/${ctx.requestId}:validate-start`);
+      await gatePromise(gate);
+      recordEvent(`${gate}/${ctx.requestId}:validate-end`);
+    },
+    handler: (ctx) => {
+      ctx.state.counter += 1;
       return { counter: ctx.state.counter };
     },
   });
@@ -566,6 +817,7 @@ function buildSync() {
 }
 
 const syncDefinition = buildSync();
+const syncTimeoutDefinition = buildSync({ validateTimeoutMs: 100 });
 
 export class SyncRoom extends syncDefinition.DurableObject {
   takeErrors(): { message: string; info: ErrorInfo }[] {
@@ -587,6 +839,9 @@ export class SyncRoom extends syncDefinition.DurableObject {
     if (next.metricsThrow !== undefined) flags.metricsThrow = next.metricsThrow;
   }
 }
+
+/** Slice 4.2 (OR8): the sync fixture with `validateTimeoutMs` = 100 ms. */
+export class SyncTimeoutRoom extends syncTimeoutDefinition.DurableObject {}
 
 export default {
   async fetch(request, env): Promise<Response> {
@@ -623,8 +878,11 @@ export interface SessionState {
 /** Grace period of the session fixture; deadlines are moved in SQL instead of waiting. */
 export const SESSION_GRACE_MS = 60_000;
 
-function buildSessionRoom(): RoomDefinition<SessionState, PlayerData, FixtureEnv> {
+function buildSessionRoom(
+  options: { idleTimeoutMs?: number } = {},
+): RoomDefinition<SessionState, PlayerData, FixtureEnv> {
   const room = defineRoom<SessionState, PlayerData, FixtureEnv>({
+    ...options,
     initialState: () => ({ counter: 0, events: [], online: {} }),
     maxParticipants: 3,
     reconnectGraceMs: SESSION_GRACE_MS,
@@ -697,6 +955,15 @@ export class SessionRoom extends sessionDefinition.DurableObject {
   }
   setFlags(next: { onErrorThrows?: boolean }): void {
     if (next.onErrorThrows !== undefined) flags.onErrorThrows = next.onErrorThrows;
+  }
+}
+
+/** Slice 4.2b: the session room with the minimum idle timeout (ADR-0027). */
+export const IDLE_TIMEOUT_MS = 30_000;
+
+export class IdleRoom extends buildSessionRoom({ idleTimeoutMs: IDLE_TIMEOUT_MS }).DurableObject {
+  takeErrors(): { message: string; info: ErrorInfo }[] {
+    return recordedErrors.splice(0, recordedErrors.length);
   }
 }
 

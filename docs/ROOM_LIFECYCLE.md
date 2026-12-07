@@ -76,20 +76,25 @@ pending socket ──dk:hello──▶ connected ──socket lost──▶ disc
 connected ──dk:leave──▶ removed (onLeave "left")         any ──room close──▶ removed (no hook)
 ```
 
-| Event                                | Effect                                                                                                                          | Hook                                       |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
-| Upgrade                              | Socket accepted as **pending**: no seat, nothing written. It must send `dk:hello` within 10 s (see [PROTOCOL.md](PROTOCOL.md)). | —                                          |
-| `dk:hello` decided                   | One transaction: row upserted, token hash rotated, `onJoin`, welcome built.                                                     | `onJoin` (`rejoin`, `resumed`)             |
-| Socket closes / errors / found stale | Status `disconnected`, `expires_at = now + grace` (fenced on the connection id; exactly once).                                  | `onDisconnect` (`cause`)                   |
-| `onDisconnect` throws                | Reported; the participant is **still** marked disconnected (without the hook's changes).                                        | —                                          |
-| Grace ends                           | Row removed by the alarm, or lazily before the next admission decision.                                                         | `onLeave` (`"expired"`)                    |
-| Reconnect within grace               | Seat, `joinedAt` and state kept; `participant.data` refreshed from the Worker identity.                                         | `onJoin` (`rejoin: true`), never `onLeave` |
+| Event                                                                                       | Effect                                                                                                                          | Hook                                       |
+| ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| Upgrade                                                                                     | Socket accepted as **pending**: no seat, nothing written. It must send `dk:hello` within 10 s (see [PROTOCOL.md](PROTOCOL.md)). | —                                          |
+| `dk:hello` decided                                                                          | One transaction: row upserted, token hash rotated, `onJoin`, welcome built.                                                     | `onJoin` (`rejoin`, `resumed`)             |
+| Socket closes / errors / found stale (also: still bound to a socket being closed with 4429) | Status `disconnected`, `expires_at = now + grace` (fenced on the connection id; exactly once).                                  | `onDisconnect` (`cause`)                   |
+| Idle timeout (Slice 4.2b, opt-in)                                                           | Same transition as a lost socket, then close **4408** `IDLE_TIMEOUT` (commit → events → close).                                 | `onDisconnect` (`cause: "idle"`)           |
+| `onDisconnect` throws                                                                       | Reported; the participant is **still** marked disconnected (without the hook's changes).                                        | —                                          |
+| Grace ends                                                                                  | Row removed by the alarm, or lazily before the next admission decision.                                                         | `onLeave` (`"expired"`)                    |
+| Reconnect within grace                                                                      | Seat, `joinedAt` and state kept; `participant.data` refreshed from the Worker identity.                                         | `onJoin` (`rejoin: true`), never `onLeave` |
 
 - Seats (`participantCount`, capacity) count connected **and** disconnected-in-grace participants. `connectedCount` and `pendingCount` are reported separately.
 - Snapshots and events go only to connected participants.
 - **Alarm.** The SDK owns `alarm()`. A subclass override is ignored and reported once.
-  - The single alarm slot is recomputed from SQLite and the live sockets: the earliest grace end, handshake deadline or repair time.
+  - The single alarm slot is recomputed from SQLite and the live sockets: the earliest grace end, handshake deadline, repair time or (with `idleTimeoutMs`) idle deadline.
+  - **Idle timeout** (Slice 4.2b, ADR-0027). Each admitted socket's last counted frame is kept in its attachment (`seenAt`, written at most every `W = idleTimeoutMs / 4`) and in memory. One classification of connected rows is shared by reconciliation and the idle sweep (ADR-0027 amendment): no live socket → `stale`; a socket being closed with 4429 (attachment or memory mark) → `stale` and the 4429 close is retried, never idle and never 4408; an active socket past its deadline → `idle` + 4408; otherwise kept. A sweep handles at most 256 sockets, earliest deadline first; the rest are continued 1 s later. If the alarm fails, the sweep also runs lazily (gated) on `dk:hello`, `getRoomInfo` and admitted frames. Sockets restored without a usable `seenAt` are stamped, never closed on first sight.
   - Failed `setAlarm` calls are retried (1, 2, 4, 8, 16, 32 s). After that, correctness relies on lazy expiry until the next event.
+  - Repairs (`#requestRepair`, also requested by every 4429 decision) only lower an in-memory hint; the slot is always recomputed as the earliest of all deadlines, floored by the failure back-off (1 s doubling to 32 s). An alarm run for any deadline also reconciles, so a repair is never lost while the instance lives; after an eviction the constructor reconciles.
+  - An alarm run before the idle continuation / back-off time (`Q-12`) handles handshakes, repairs and expiry but does not sweep idle sockets early.
+  - **Known limitation (D28, kept):** if every `setAlarm` retry fails and no event arrives, a pending repair — for example a row still bound to a half-open socket closed with 4429 — waits for the next event. Every observing path (`getRoomInfo`, `dk:hello`, a new instance) reconciles first, so the stale `connected` state is never reported.
 - **Storage failures.** Admission, the handshake, disconnects and the alarm never throw into the runtime. They report through `onError` (`phase`: `join`, `handshake`, `disconnect`, `alarm`, `leave`). A failed disconnect is repaired later from SQLite and the live sockets.
 
 ## What is not covered yet
@@ -98,5 +103,5 @@ connected ──dk:leave──▶ removed (onLeave "left")         any ──roo
 - **Done in Slice 3.3 (experimental, local tests only):** resume tokens and reconnect grace periods, `dk:leave`, alarm-based expiry.
 - **Phase 4:**
   - general rate limiting (`RATE_LIMITED`);
-  - idle timeouts;
+  - idle timeouts — **done in Slice 4.2b** (experimental, opt-in, local tests only);
   - alarm-based cleanup of closed rooms.

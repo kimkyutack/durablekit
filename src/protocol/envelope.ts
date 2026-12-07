@@ -114,6 +114,18 @@ export interface WelcomePayload<View = unknown> {
 export const HELLO_MESSAGE_TYPE = "dk:hello";
 /** Ends the participant's membership (`onLeave` reason `"left"`), then the socket closes 1000. */
 export const LEAVE_MESSAGE_TYPE = "dk:leave";
+/** Heartbeat request type (Slice 4.2b, ADR-0027). Internal: not exported from the package. */
+export const PING_MESSAGE_TYPE = "dk:ping";
+/** Heartbeat answer type (server → client only). Internal: not exported from the package. */
+export const PONG_MESSAGE_TYPE = "dk:pong";
+/**
+ * The only accepted heartbeat: this exact text (no `id`, no payload, no whitespace). The
+ * SDK answers {@link PONG_FRAME}. Any other frame of type `dk:ping` is `INVALID_MESSAGE`.
+ * Internal (documented in PROTOCOL.md); not exported from the package.
+ */
+export const PING_FRAME = '{"v":1,"type":"dk:ping"}';
+/** The SDK's answer to {@link PING_FRAME}. Internal; not exported from the package. */
+export const PONG_FRAME = '{"v":1,"type":"dk:pong"}';
 /** Resume tokens: 32 random bytes, base64url without padding. */
 export const RESUME_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 /** Largest accepted `dk:hello` frame (UTF-8 bytes). */
@@ -243,11 +255,13 @@ export type EnvelopeParseResult =
       readonly details?: FlatJsonObject;
     };
 
+type EnvelopeParseFailure = Extract<EnvelopeParseResult, { readonly ok: false }>;
+
 function invalid(
   requestId: string | null,
   message: string,
   details?: FlatJsonObject,
-): EnvelopeParseResult {
+): EnvelopeParseFailure {
   return {
     ok: false,
     requestId,
@@ -259,18 +273,42 @@ function invalid(
 
 /** Parses and validates one text frame. Never throws. */
 export function parseClientRequest(text: string): EnvelopeParseResult {
+  const parsed = parseClientFrame(text, Number.POSITIVE_INFINITY);
+  return parsed.ok ? { ok: true, request: parsed.request } : parsed;
+}
+
+/** Value and container counts of a parsed frame (Slice 4.1 §5.2). */
+export interface FrameCounts {
+  readonly values: number;
+  readonly containers: number;
+}
+
+/** @internal Result of {@link parseClientFrame}. */
+export type FrameParseResult =
+  | { readonly ok: true; readonly request: ClientRequest; readonly counts: FrameCounts }
+  | EnvelopeParseFailure;
+
+/**
+ * @internal Parses one text frame, checks that the **whole** parsed frame has at most
+ * `valueLimit` values (Slice 4.1 post-parse check, §5.9.4), and validates the envelope.
+ * Returns the value and container counts used for admission. Never throws.
+ */
+export function parseClientFrame(text: string, valueLimit: number): FrameParseResult {
   let value: unknown;
   try {
     value = JSON.parse(text);
   } catch {
     return invalid(null, "Frame is not valid JSON.");
   }
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return invalid(null, "Frame must be a JSON object.");
-  }
-  const frame = value as Record<string, unknown>;
+  const isObject = typeof value === "object" && value !== null && !Array.isArray(value);
+  const frame = (isObject ? value : {}) as Record<string, unknown>;
   const requestId =
     typeof frame.id === "string" && REQUEST_ID_PATTERN.test(frame.id) ? frame.id : null;
+  const counts = countValues(value, valueLimit);
+  if (counts === null) {
+    return invalid(requestId, `Frame has more than ${String(valueLimit)} JSON values.`);
+  }
+  if (!isObject) return invalid(null, "Frame must be a JSON object.");
 
   if (!("v" in frame)) return invalid(requestId, "Missing protocol version field `v`.");
   if (typeof frame.v !== "number" || !Number.isInteger(frame.v)) {
@@ -307,7 +345,29 @@ export function parseClientRequest(text: string): EnvelopeParseResult {
   return {
     ok: true,
     request: { v: PROTOCOL_VERSION, type: frame.type, id: requestId, payload: frame.payload },
+    counts,
   };
+}
+
+/**
+ * Counts every value of a parsed JSON value (the root included) and its containers, with
+ * an explicit stack; `null` as soon as the count exceeds `limit`.
+ */
+function countValues(root: unknown, limit: number): FrameCounts | null {
+  let values = 1;
+  let containers = 0;
+  if (values > limit) return null;
+  const stack: object[] = typeof root === "object" && root !== null ? [root] : [];
+  for (let current = stack.pop(); current !== undefined; current = stack.pop()) {
+    containers += 1;
+    const children: unknown[] = Array.isArray(current) ? current : Object.values(current);
+    values += children.length;
+    if (values > limit) return null;
+    for (const child of children) {
+      if (typeof child === "object" && child !== null) stack.push(child);
+    }
+  }
+  return { values, containers };
 }
 
 /** True if `value` nests objects/arrays more than `limit` levels deep. Iterative. */
